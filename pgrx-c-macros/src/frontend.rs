@@ -2306,12 +2306,13 @@ fn semantic_options(
     Ok((overflow, unsupported))
 }
 
-/// Recognize only reviewed path mapping and register-clear modes; unrecognized `-f` options still
-/// reject the profile so a new ABI or language mode cannot silently enter Rust lowering.
+/// Recognize only reviewed path mapping, random seed, and register-clear modes; unrecognized `-f`
+/// options still reject the profile so a new ABI or language mode cannot silently enter Rust lowering.
 fn is_packaging_codegen_option(argument: &str) -> bool {
     ["-ffile-prefix-map=", "-fdebug-prefix-map=", "-fmacro-prefix-map="]
         .into_iter()
         .any(|prefix| argument.strip_prefix(prefix).is_some_and(|mapping| mapping.contains('=')))
+        || argument.strip_prefix("-frandom-seed=").is_some_and(|seed| !seed.is_empty())
         || matches!(
             argument,
             "-fzero-call-used-regs=skip"
@@ -4149,6 +4150,7 @@ mod tests {
             "-ffile-prefix-map=/build=/source",
             "-fdebug-prefix-map=/build=/source",
             "-fmacro-prefix-map=/build=/source",
+            "-frandom-seed=l4091jkgi1",
             "-fzero-call-used-regs=used-gpr",
         ] {
             assert!(
@@ -4159,6 +4161,7 @@ mod tests {
         for option in [
             "-fzero-call-used-regs=unknown",
             "-ffile-prefix-map=missing",
+            "-frandom-seed=",
             "-fpack-struct=1",
             "-fnon-call-exceptions",
             "-funknown-semantics",
