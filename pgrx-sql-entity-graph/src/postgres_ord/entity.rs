@@ -92,11 +92,11 @@ impl ToSql for PostgresOrdEntity<'_> {
             -- {full_path}\n\
             CREATE OPERATOR FAMILY {schema}{name}_btree_ops USING btree;\n\
             CREATE OPERATOR CLASS {schema}{name}_btree_ops DEFAULT FOR TYPE {schema}{name} USING btree FAMILY {schema}{name}_btree_ops AS\n\
-                    \tOPERATOR 1 <,\n\
-                    \tOPERATOR 2 <=,\n\
-                    \tOPERATOR 3 =,\n\
-                    \tOPERATOR 4 >=,\n\
-                    \tOPERATOR 5 >,\n\
+                    \tOPERATOR 1 {schema}<,\n\
+                    \tOPERATOR 2 {schema}<=,\n\
+                    \tOPERATOR 3 {schema}=,\n\
+                    \tOPERATOR 4 {schema}>=,\n\
+                    \tOPERATOR 5 {schema}>,\n\
                     \tFUNCTION 1 {schema}{cmp_fn_name}({schema}{name}, {schema}{name});\
             ",
             cmp_fn_name = self.cmp_fn_name(),

@@ -474,12 +474,31 @@ impl ToSql for PgExternEntity<'_> {
         );
 
         if let Some(op) = &self.operator {
+            let schema = self
+                .schema
+                .map(|schema| format!("{schema}."))
+                .unwrap_or_else(|| context.schema_prefix_for(&self_index));
+
+            let qualify_op = |op_ref: &str| -> String {
+                let trimmed = op_ref.trim_start();
+                if schema.is_empty()
+                    || trimmed.contains('.')
+                    || trimmed
+                        .get(..9)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("OPERATOR("))
+                {
+                    op_ref.to_string()
+                } else {
+                    format!("OPERATOR({schema}{trimmed})")
+                }
+            };
+
             let mut optionals = vec![];
             if let Some(it) = op.commutator {
-                optionals.push(format!("\tCOMMUTATOR = {it}"));
+                optionals.push(format!("\tCOMMUTATOR = {}", qualify_op(it)));
             };
             if let Some(it) = op.negator {
-                optionals.push(format!("\tNEGATOR = {it}"));
+                optionals.push(format!("\tNEGATOR = {}", qualify_op(it)));
             };
             if let Some(it) = op.restrict {
                 optionals.push(format!("\tRESTRICT = {it}"));
@@ -515,11 +534,6 @@ impl ToSql for PgExternEntity<'_> {
                 "operator right argument",
                 &right_arg.used_ty,
             )?;
-
-            let schema = self
-                .schema
-                .map(|schema| format!("{schema}."))
-                .unwrap_or_else(|| context.schema_prefix_for(&self_index));
 
             let operator_sql = format!(
                 "\n\n\

@@ -43,6 +43,30 @@ mod test_schema {
     #[pg_binary_protocol]
     #[pgrx(sql = "CREATE TYPE test_schema.ManuallyRenderedType;")]
     pub struct OverriddenType(pub u64);
+
+    #[derive(
+        Debug,
+        Clone,
+        Copy,
+        Eq,
+        PartialEq,
+        Ord,
+        PartialOrd,
+        Hash,
+        PostgresType,
+        PostgresEq,
+        PostgresOrd,
+        PostgresHash,
+        Serialize,
+        Deserialize
+    )]
+    #[pg_binary_protocol]
+    pub struct SchemaOrdHashType(pub u64);
+
+    #[pg_extern]
+    fn make_schema_ord_hash(v: i64) -> SchemaOrdHashType {
+        SchemaOrdHashType(v as u64)
+    }
 }
 
 #[pg_extern(schema = "test_schema")]
@@ -133,5 +157,34 @@ mod tests {
             "SELECT exists(SELECT 1 FROM pg_type WHERE typname = 'manuallyrenderedtype');",
         );
         assert_eq!(result, Ok(Some(true)));
+    }
+
+    #[pg_test]
+    fn ord_and_hash_in_pg_schema_support_btree_and_hash_indexes() {
+        Spi::run(
+            "CREATE TEMP TABLE t_schema_ops (v test_schema.SchemaOrdHashType);
+             CREATE INDEX t_schema_ops_btree_idx ON t_schema_ops USING btree (v);
+             CREATE INDEX t_schema_ops_hash_idx ON t_schema_ops USING hash (v);
+             INSERT INTO t_schema_ops VALUES
+                 (test_schema.make_schema_ord_hash(3)),
+                 (test_schema.make_schema_ord_hash(1)),
+                 (test_schema.make_schema_ord_hash(2));",
+        )
+        .expect("creating btree/hash indexes and inserting values should succeed");
+
+        let count = Spi::get_one::<i64>(
+            "SELECT count(*) FROM t_schema_ops WHERE v OPERATOR(test_schema.=) test_schema.make_schema_ord_hash(2);",
+        );
+        assert_eq!(count, Ok(Some(1)));
+
+        let min_matches = Spi::get_one::<bool>(
+            "SELECT (SELECT v FROM t_schema_ops ORDER BY v ASC LIMIT 1) OPERATOR(test_schema.=) test_schema.make_schema_ord_hash(1);",
+        );
+        assert_eq!(min_matches, Ok(Some(true)));
+
+        let shell_count = Spi::get_one::<i64>(
+            "SELECT count(*) FROM pg_operator WHERE oprleft = 'test_schema.SchemaOrdHashType'::regtype AND oprcode = 0;",
+        );
+        assert_eq!(shell_count, Ok(Some(0)), "no leftover shell operators should exist");
     }
 }

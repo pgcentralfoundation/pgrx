@@ -1622,10 +1622,13 @@ fn connect_hashes<'a>(
 
         make_type_or_enum_connection(graph, index, item.type_ident, types, enums);
 
-        if let Some((_, extern_index)) = externs.iter().find(|(extern_item, _)| {
-            item.module_path == extern_item.module_path && extern_item.name == item.fn_name()
+        let hash_fn_name = item.fn_name();
+        let eq_fn_name = item.eq_fn_name();
+        for (_, &extern_index) in externs.iter().filter(|(extern_item, _)| {
+            item.module_path == extern_item.module_path
+                && (extern_item.name == hash_fn_name || extern_item.name == eq_fn_name)
         }) {
-            graph.add_edge(*extern_index, index, SqlGraphRequires::By);
+            graph.add_edge(extern_index, index, SqlGraphRequires::By);
         }
     }
 }
@@ -3676,5 +3679,176 @@ mod tests {
         let (out, _) = slice_with_warnings(&sql, &["state_fn".into()], "myext", Some("myext"));
         assert!(out.contains("'$libdir/myext'"), "missing libdir substitution:\n{out}");
         assert!(!out.contains("'MODULE_PATHNAME'"), "raw placeholder leaked:\n{out}");
+    }
+
+    #[test]
+    fn ord_and_hash_schema_qualify_operators_in_pg_schema() {
+        let schema = schema_entity("tests::rs", "rs");
+        let mut ty = type_entity("CompactUuid", "tests::rs::CompactUuid", "tests::rs::CompactUuid");
+        ty.module_path = "tests::rs";
+        ty.in_fn_path = "tests::rs::compactuuid_in";
+        ty.out_fn_path = "tests::rs::compactuuid_out";
+
+        let cstring = external_type("&core::ffi::CStr", "&core::ffi::CStr", "cstring");
+        let text = external_type("alloc::string::String", "alloc::string::String", "text");
+        let compact_ty = used_type(
+            "tests::rs::CompactUuid",
+            "tests::rs::CompactUuid",
+            "CompactUuid",
+            TypeOrigin::ThisExtension,
+        );
+
+        let mut in_fn = function_entity(
+            "compactuuid_in",
+            vec![PgExternArgumentEntity { pattern: "input", used_ty: cstring }],
+            PgExternReturnEntity::Type { ty: compact_ty.clone() },
+        );
+        in_fn.module_path = "tests::rs";
+        in_fn.full_path = "tests::rs::compactuuid_in";
+
+        let mut out_fn = function_entity(
+            "compactuuid_out",
+            vec![PgExternArgumentEntity { pattern: "input", used_ty: compact_ty.clone() }],
+            PgExternReturnEntity::Type { ty: text },
+        );
+        out_fn.module_path = "tests::rs";
+        out_fn.full_path = "tests::rs::compactuuid_out";
+
+        let mut eq_fn = function_entity(
+            "compactuuid_eq",
+            vec![
+                PgExternArgumentEntity { pattern: "left", used_ty: compact_ty.clone() },
+                PgExternArgumentEntity { pattern: "right", used_ty: compact_ty.clone() },
+            ],
+            PgExternReturnEntity::Type { ty: external_type("bool", "bool", "bool") },
+        );
+        eq_fn.module_path = "tests::rs";
+        eq_fn.full_path = "tests::rs::compactuuid_eq";
+        eq_fn.operator = Some(PgOperatorEntity {
+            opname: Some("="),
+            commutator: Some("="),
+            negator: Some("<>"),
+            restrict: Some("eqsel"),
+            join: Some("eqjoinsel"),
+            hashes: true,
+            merges: true,
+        });
+
+        let mut ord = ord_entity("CompactUuid");
+        ord.module_path = "tests::rs";
+        ord.full_path = "tests::rs::CompactUuid";
+        ord.type_ident = "tests::rs::CompactUuid";
+
+        let mut hash = hash_entity("CompactUuid");
+        hash.module_path = "tests::rs";
+        hash.full_path = "tests::rs::CompactUuid";
+        hash.type_ident = "tests::rs::CompactUuid";
+
+        let sql = PgrxSql::build(
+            vec![
+                SqlGraphEntity::ExtensionRoot(control_file()),
+                SqlGraphEntity::Schema(schema),
+                SqlGraphEntity::Type(ty),
+                SqlGraphEntity::Function(in_fn),
+                SqlGraphEntity::Function(out_fn),
+                SqlGraphEntity::Ord(ord.clone()),
+                SqlGraphEntity::Hash(hash.clone()),
+                SqlGraphEntity::Function(eq_fn),
+            ]
+            .into_iter(),
+            "myext".into(),
+            false,
+        )
+        .unwrap();
+
+        let full = sql.to_sql().expect("full schema should render");
+        assert!(
+            full.contains("COMMUTATOR = OPERATOR(rs.=)"),
+            "operator commutator should be schema-qualified:\n{full}"
+        );
+        assert!(
+            full.contains("NEGATOR = OPERATOR(rs.<>)"),
+            "operator negator should be schema-qualified:\n{full}"
+        );
+        for op in ["<", "<=", "=", ">=", ">"] {
+            assert!(
+                full.contains(&format!("rs.{op},")),
+                "btree operator {op} should be schema-qualified:\n{full}"
+            );
+        }
+        assert!(
+            full.contains("OPERATOR    1   rs.=  (rs.CompactUuid, rs.CompactUuid),"),
+            "hash equality operator should be schema-qualified:\n{full}"
+        );
+
+        let hash_idx = sql.hashes[&hash];
+        let (sliced_hash, warnings) = slice_by_nodes(&sql, &[hash_idx], "myext", Some("myext"));
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert!(
+            sliced_hash.contains("CREATE OPERATOR rs.="),
+            "hash operator class slice must include schema `=` operator dependency:\n{sliced_hash}"
+        );
+        assert!(
+            sliced_hash.contains("OPERATOR    1   rs.=  (rs.CompactUuid, rs.CompactUuid),"),
+            "hash operator class slice should schema-qualify `=` operator:\n{sliced_hash}"
+        );
+    }
+
+    #[test]
+    fn ord_and_hash_schema_qualify_operators_for_control_schema_slice() {
+        let mut ty = type_entity("Sortable", "tests::Sortable", "tests::Sortable");
+        ty.in_fn_path = "sortable_in";
+        ty.out_fn_path = "sortable_out";
+
+        let cstring = external_type("&core::ffi::CStr", "&core::ffi::CStr", "cstring");
+        let text = external_type("alloc::string::String", "alloc::string::String", "text");
+        let sortable_ty =
+            used_type("tests::Sortable", "tests::Sortable", "Sortable", TypeOrigin::ThisExtension);
+
+        let in_fn = function_entity(
+            "sortable_in",
+            vec![PgExternArgumentEntity { pattern: "input", used_ty: cstring }],
+            PgExternReturnEntity::Type { ty: sortable_ty.clone() },
+        );
+        let out_fn = function_entity(
+            "sortable_out",
+            vec![PgExternArgumentEntity { pattern: "input", used_ty: sortable_ty }],
+            PgExternReturnEntity::Type { ty: text },
+        );
+
+        let ord = ord_entity("Sortable");
+        let hash = hash_entity("Sortable");
+
+        let sql = PgrxSql::build(
+            vec![
+                SqlGraphEntity::ExtensionRoot(control_file_with_schema("fixed_schema")),
+                SqlGraphEntity::Type(ty),
+                SqlGraphEntity::Function(in_fn),
+                SqlGraphEntity::Function(out_fn),
+                SqlGraphEntity::Ord(ord.clone()),
+                SqlGraphEntity::Hash(hash.clone()),
+            ]
+            .into_iter(),
+            "myext".into(),
+            false,
+        )
+        .unwrap();
+
+        let ord_idx = sql.ords[&ord];
+        let hash_idx = sql.hashes[&hash];
+        let (out, warnings) = slice_by_nodes(&sql, &[ord_idx, hash_idx], "myext", Some("myext"));
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        for op in ["<", "<=", "=", ">=", ">"] {
+            assert!(
+                out.contains(&format!("fixed_schema.{op},")),
+                "slice btree operator {op} should use control schema:\n{out}"
+            );
+        }
+        assert!(
+            out.contains(
+                "OPERATOR    1   fixed_schema.=  (fixed_schema.Sortable, fixed_schema.Sortable),"
+            ),
+            "slice hash operator should use control schema:\n{out}"
+        );
     }
 }
