@@ -36,6 +36,10 @@ impl PostgresHashEntity<'_> {
     pub(crate) fn fn_name(&self) -> String {
         format!("{}_hash", self.name.to_lowercase())
     }
+
+    pub(crate) fn eq_fn_name(&self) -> String {
+        format!("{}_eq", self.name.to_lowercase())
+    }
 }
 
 impl<'a> From<PostgresHashEntity<'a>> for SqlGraphEntity<'a> {
@@ -71,7 +75,7 @@ impl ToSql for PostgresHashEntity<'_> {
                             -- {full_path}\n\
                             CREATE OPERATOR FAMILY {schema}{name}_hash_ops USING hash;\n\
                             CREATE OPERATOR CLASS {schema}{name}_hash_ops DEFAULT FOR TYPE {schema}{name} USING hash FAMILY {schema}{name}_hash_ops AS\n\
-                                \tOPERATOR    1   =  ({schema}{name}, {schema}{name}),\n\
+                                \tOPERATOR    1   {schema}=  ({schema}{name}, {schema}{name}),\n\
                                 \tFUNCTION    1   {schema}{fn_name}({schema}{name});\
                             ",
             name = self.name,
