@@ -190,6 +190,8 @@ The extension's name is the name of the one `.control` file next to `Cargo.toml`
 
 If you'd like to create a "background worker" instead, specify the `--bgworker` argument.
 
+If the target directory already exists, `cargo pgrx new` refuses to write into it unless you pass `--force`. With `--force`, it writes the template into the existing directory and overwrites any existing template files.
+
 `cargo pgrx new` does not initialize the directory as a git repo, but it does create a `.gitignore` file in case you decide to do so.
 
 > **Workspace users:** `cargo pgrx new $NAME` will create a `$NAME/.cargo/config.toml`, you should move this into your workspace root as `.cargo/config.toml`.
@@ -210,6 +212,7 @@ ARGS:
 
 OPTIONS:
     -b, --bgworker    Create a background worker template
+        --force       Write into an existing directory, overwriting template files
     -h, --help        Print help information
     -v, --verbose     Enable info logs, -vv for debug, -vvv for trace
     -V, --version     Print version information
