@@ -8,7 +8,9 @@ files and is not a migration tool for an existing extension.
 cargo pgrx new [OPTIONS] <NAME>
 ```
 
-`-b, --bgworker` selects the background worker template.
+`-b, --bgworker` selects the background worker template. The target directory
+must not already exist; `--force` writes the template into an existing directory
+and overwrites existing template files.
 
 ## Generated files
 

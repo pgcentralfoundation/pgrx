@@ -7,10 +7,9 @@
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
-use eyre::eyre;
+use eyre::{WrapErr, eyre};
 use std::io::Write;
 use std::path::PathBuf;
-use std::str::FromStr;
 
 use crate::CommandExecute;
 
@@ -23,6 +22,9 @@ pub(crate) struct New {
     /// Create a background worker template
     #[clap(long, short)]
     bgworker: bool,
+    /// Write into an existing directory, overwriting template files
+    #[clap(long)]
+    force: bool,
     #[clap(from_global, action = ArgAction::Count)]
     verbose: u8,
 }
@@ -31,8 +33,8 @@ impl CommandExecute for New {
     #[tracing::instrument(level = "error", skip(self))]
     fn execute(self) -> eyre::Result<()> {
         validate_extension_name(&self.name)?;
-        let path = PathBuf::from_str(&format!("{}/", self.name)).unwrap();
-        create_crate_template(path, &self.name, self.bgworker)
+        let path = PathBuf::from(&self.name);
+        create_crate_template(path, &self.name, self.bgworker, self.force)
     }
 }
 
@@ -50,7 +52,25 @@ pub(crate) fn create_crate_template(
     path: PathBuf,
     name: &str,
     is_bgworker: bool,
+    force: bool,
 ) -> eyre::Result<()> {
+    if !force {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                return Err(eyre!(
+                    "destination `{}` already exists; pass `--force` to write the template there and overwrite existing template files",
+                    path.display()
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).wrap_err_with(|| {
+                    format!("failed to inspect destination `{}`", path.display())
+                });
+            }
+        }
+    }
+
     create_directory_structure(path.clone())?;
     create_control_file(path.clone(), name)?;
     create_cargo_toml(path.clone(), name)?;
@@ -148,4 +168,43 @@ fn create_setup_out(mut filename: PathBuf, name: &str) -> Result<(), std::io::Er
     let mut file = std::fs::File::create(filename)?;
     file.write_all(format!(include_str!("../templates/setup_out"), name = name).as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_template_in_new_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("my_ext");
+
+        create_crate_template(path.clone(), "my_ext", false, false).unwrap();
+
+        assert!(path.join("Cargo.toml").is_file());
+        assert!(path.join("src/lib.rs").is_file());
+    }
+
+    #[test]
+    fn refuses_existing_destination_without_force_and_allows_force() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("my_ext");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("README.md"), "existing").unwrap();
+
+        let error = create_crate_template(path.clone(), "my_ext", true, false).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("already exists"), "{message}");
+        assert!(message.contains("--force"), "{message}");
+        assert!(!path.join("src/lib.rs").exists());
+
+        create_crate_template(path.clone(), "my_ext", true, true).unwrap();
+        let lib_rs = path.join("src/lib.rs");
+        assert!(lib_rs.is_file());
+        assert_eq!(std::fs::read_to_string(path.join("README.md")).unwrap(), "existing");
+
+        std::fs::write(&lib_rs, "// keep me").unwrap();
+        create_crate_template(path.clone(), "my_ext", true, true).unwrap();
+        assert_ne!(std::fs::read_to_string(&lib_rs).unwrap(), "// keep me");
+    }
 }
