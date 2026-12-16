@@ -1,0 +1,6 @@
+comment = 'custom_options: registering PostgreSQL customized options (GUCs) from Rust'
+default_version = '@CARGO_VERSION@'
+module_pathname = 'custom_options'
+relocatable = false
+superuser = false
+trusted = false
