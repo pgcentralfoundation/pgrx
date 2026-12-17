@@ -8,6 +8,17 @@ use core::ptr;
 /// # Safety
 /// As BorrowDatum, due to the blanket implementation.
 pub unsafe trait Element {
+    /// Fixed byte stride between consecutive non-null elements in a PostgreSQL `ArrayType`,
+    /// including any alignment padding, when `Self` has a statically fixed element layout.
+    ///
+    /// # Safety
+    /// When `Some(stride)` is provided:
+    /// - `stride` must be non-zero.
+    /// - Every non-null element of `Self` in a PostgreSQL `ArrayType` must occupy exactly
+    ///   `stride` bytes (including `typalign` padding), so that the `k`-th non-null element is
+    ///   valid to borrow via [`Element::borrow_unchecked`] at `data_ptr.add(k * stride)`.
+    const FIXED_STRIDE: Option<usize> = None;
+
     unsafe fn point_from(ptr: ptr::NonNull<u8>) -> ptr::NonNull<Self>;
 
     /// Cast a pointer to aligned varlena headers to this type

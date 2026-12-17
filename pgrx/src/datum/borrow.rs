@@ -97,6 +97,8 @@ macro_rules! impl_borrow_fixed_len {
                 };
             }
             unsafe impl Element for $value_ty {
+                const FIXED_STRIDE: Option<usize> = Some(mem::size_of::<Self>());
+
                 unsafe fn point_from(ptr: ptr::NonNull<u8>) -> ptr::NonNull<Self> {
                     #[cfg(target_endian = "big")]
                     unsafe {

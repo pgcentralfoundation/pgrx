@@ -60,8 +60,8 @@ where
     ///
     /// Note this is still `false` if the array has a null bitmap but no actual SQL-null elements.
     pub fn contains_nulls(&self) -> bool {
-        // SAFETY: Constructive validity from ref and function is non-mutating
-        unsafe { pg_sys::array_contains_nulls((&raw const self.head).cast_mut()) }
+        // SAFETY: The bitmap lies in `self`, and a shared borrow cannot write to it.
+        unsafe { self.as_raw().null_bitmap() }.is_some_and(|bitmap| bitmap.contains_nulls())
     }
 }
 
@@ -213,22 +213,35 @@ where
     /// Iterate all elements of the array, including nulls
     #[doc(alias = "unnest")]
     pub fn iter(&self) -> ArrayIter<'_, T> {
-        let nelems = self.nelems();
         let raw = self.as_raw();
+        let nelems = raw.len();
         // SAFETY: The bitmap lies in `self`, which the iterator borrows, and a shared borrow of
         // an array cannot write to it.
-        let nulls = unsafe { raw.null_bitmap() };
+        let nulls = unsafe { raw.null_bitmap_with_len(nelems) };
+        self.iter_from(raw, nelems, nulls)
+    }
 
+    fn iter_from<'arr>(
+        &'arr self,
+        raw: RawArray,
+        nelems: usize,
+        nulls: Option<NullBitmap<'arr>>,
+    ) -> ArrayIter<'arr, T> {
         let data = unsafe { ptr::NonNull::new_unchecked(raw.data_ptr().cast_mut()) };
         let arr = self;
         let index = 0;
         let offset = 0;
-        // SAFETY: self borrows an aligned initialized ArrayType header. from_ref
-        // preserves its provenance, and the macro reads only the scalar element Oid.
-        let align = Layout::lookup_oid(pg_sys::Oid::from(unsafe {
-            pg_sys::ARR_ELEMTYPE!(core::ptr::from_ref(&self.head)).get()
-        }))
-        .align;
+        let align = if T::FIXED_STRIDE.is_some() {
+            // Unused when T::FIXED_STRIDE is known at compile time.
+            Align::Byte
+        } else {
+            // SAFETY: self borrows an aligned initialized ArrayType header. from_ref
+            // preserves its provenance, and the macro reads only the scalar element Oid.
+            Layout::lookup_oid(pg_sys::Oid::from(unsafe {
+                pg_sys::ARR_ELEMTYPE!(core::ptr::from_ref(&self.head)).get()
+            }))
+            .align
+        };
 
         ArrayIter { data, nulls, nelems, arr, index, offset, align }
     }
@@ -236,18 +249,68 @@ where
     /// Iterate only non-null elements of the array
     ///
     /// This is permissive and disregards SQL-null elements entirely rather than causing a panic.
-    /// It can perform better in some cases by minimizing handling overhead for SQL nulls.
+    /// It minimizes handling overhead for SQL nulls by avoiding per-element null-bitmap checks.
     pub fn iter_non_null(&self) -> impl Iterator<Item = &T> {
-        // FIXME(perf): the performance note in the doc comment is currently unimplemented
-        self.iter().filter_map(|elem| elem.into_option())
+        let raw = self.as_raw();
+        let nelems = raw.len();
+        // SAFETY: The bitmap lies in `self`, which the iterator borrows, and a shared borrow of
+        // an array cannot write to it.
+        let nulls = unsafe { raw.null_bitmap_with_len(nelems) };
+        let remaining = match nulls {
+            None => nelems,
+            Some(nulls) => nulls.count_valid(),
+        };
+        let data = unsafe { ptr::NonNull::new_unchecked(raw.data_ptr().cast_mut()) };
+        let align = if T::FIXED_STRIDE.is_some() || remaining == 0 {
+            Align::Byte
+        } else {
+            // SAFETY: self borrows an aligned initialized ArrayType header. from_ref
+            // preserves its provenance, and the macro reads only the scalar element Oid.
+            Layout::lookup_oid(pg_sys::Oid::from(unsafe {
+                pg_sys::ARR_ELEMTYPE!(core::ptr::from_ref(&self.head)).get()
+            }))
+            .align
+        };
+
+        ArrayNonNullIter { data, offset: 0, remaining, align, _marker: PhantomData }
     }
 
     /// Borrow the nth element (0-indexed)
     ///
-    /// `FlatArray::get` may have to iterate elements, so this is `O(n)` in the general case
+    /// `FlatArray::get` is `O(1)` for fixed-size, null-free elements, and may need to scan
+    /// the null bitmap or iterate variable-sized elements in the general case.
     pub fn get(&self, index: usize) -> Option<Nullable<&T>> {
-        // FIXME(perf): we can do better than iteration if T: Sized and the array is null-free
-        self.iter().nth(index)
+        let raw = self.as_raw();
+        let nelems = raw.len();
+        if index >= nelems {
+            return None;
+        }
+        // SAFETY: `self` borrows the array for the returned lifetime, so the bitmap
+        // and data remain alive and unmodified.
+        let nulls = unsafe { raw.null_bitmap_with_len(nelems) };
+        if let Some(stride) = T::FIXED_STRIDE {
+            let offset = match nulls {
+                None => index * stride,
+                Some(nulls) => {
+                    if nulls.is_null(index)? {
+                        return Some(Nullable::Null);
+                    }
+                    nulls.count_valid_before(index) * stride
+                }
+            };
+            // SAFETY: `index < nelems` and `T::FIXED_STRIDE` guarantees every non-null element
+            // starts at `(preceding non-null count) * stride` within `self`'s data buffer,
+            // properly aligned and initialized for `T`.
+            let ptr = unsafe { ptr::NonNull::new_unchecked(raw.data_ptr().cast_mut()).add(offset) };
+            return Some(Nullable::Valid(unsafe { T::borrow_unchecked(ptr) }));
+        }
+
+        if let Some(nulls) = nulls
+            && nulls.is_null(index)?
+        {
+            return Some(Nullable::Null);
+        }
+        self.iter_from(raw, nelems, nulls).nth(index)
     }
 
     /// Obtain `&[T]` if the array has no nulls
@@ -380,6 +443,7 @@ where
 {
     type Item = Nullable<&'arr T>;
 
+    #[inline]
     fn next(&mut self) -> Option<Nullable<&'arr T>> {
         if self.index >= self.nelems {
             return None;
@@ -397,11 +461,123 @@ where
         } else {
             let borrow = unsafe { T::borrow_unchecked(self.data.add(self.offset)) };
             // As we always have a borrow, we just ask Rust what the array element's size is
-            self.offset += self.align.pad(mem::size_of_val(borrow));
+            let stride = match T::FIXED_STRIDE {
+                Some(stride) => stride,
+                None => self.align.pad(mem::size_of_val(borrow)),
+            };
+            self.offset += stride;
             Some(Nullable::Valid(borrow))
         }
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.nelems - self.index;
+        (remaining, Some(remaining))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<Nullable<&'arr T>> {
+        let Some(stride) = T::FIXED_STRIDE else {
+            for _ in 0..n {
+                self.next()?;
+            }
+            return self.next();
+        };
+        let remaining = self.nelems - self.index;
+        if n >= remaining {
+            self.index = self.nelems;
+            return None;
+        }
+        let target = self.index + n;
+        let valid_skipped = match self.nulls {
+            None => n,
+            Some(nulls) => {
+                let skipped =
+                    nulls.count_valid_before(target) - nulls.count_valid_before(self.index);
+                if nulls.is_null(target).unwrap() {
+                    self.index = target + 1;
+                    self.offset += skipped * stride;
+                    return Some(Nullable::Null);
+                }
+                skipped
+            }
+        };
+        self.index = target + 1;
+        // SAFETY: `target < self.nelems` is non-null, and `self.offset + valid_skipped * stride`
+        // points to that element inside the `FlatArray` data buffer.
+        let borrow =
+            unsafe { T::borrow_unchecked(self.data.add(self.offset + valid_skipped * stride)) };
+        self.offset += (valid_skipped + 1) * stride;
+        Some(Nullable::Valid(borrow))
+    }
 }
+
+/// Iterator over non-null elements of a [`FlatArray`].
+#[derive(Clone)]
+struct ArrayNonNullIter<'arr, T>
+where
+    T: ?Sized + Element,
+{
+    data: ptr::NonNull<u8>,
+    offset: usize,
+    remaining: usize,
+    align: Align,
+    _marker: PhantomData<&'arr T>,
+}
+
+impl<'arr, T> Iterator for ArrayNonNullIter<'arr, T>
+where
+    T: ?Sized + Element,
+{
+    type Item = &'arr T;
+
+    #[inline]
+    fn next(&mut self) -> Option<&'arr T> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        // SAFETY: `self.remaining` counts unconsumed non-null elements packed contiguously from
+        // `self.data`, so `self.data.add(self.offset)` points to a valid initialized `T`.
+        let borrow = unsafe { T::borrow_unchecked(self.data.add(self.offset)) };
+        let stride = match T::FIXED_STRIDE {
+            Some(stride) => stride,
+            None => self.align.pad(mem::size_of_val(borrow)),
+        };
+        self.offset += stride;
+        Some(borrow)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+
+    #[inline]
+    fn nth(&mut self, n: usize) -> Option<&'arr T> {
+        let Some(stride) = T::FIXED_STRIDE else {
+            for _ in 0..n {
+                self.next()?;
+            }
+            return self.next();
+        };
+        if n >= self.remaining {
+            self.remaining = 0;
+            return None;
+        }
+        self.remaining -= n + 1;
+        self.offset += n * stride;
+        // SAFETY: `n < self.remaining` before decrement, so `self.data.add(self.offset)`
+        // points to an initialized non-null `T` within the `FlatArray` data buffer.
+        let borrow = unsafe { T::borrow_unchecked(self.data.add(self.offset)) };
+        self.offset += stride;
+        Some(borrow)
+    }
+}
+
+impl<'arr, T> ExactSizeIterator for ArrayNonNullIter<'arr, T> where T: ?Sized + Element {}
+impl<'arr, T> FusedIterator for ArrayNonNullIter<'arr, T> where T: ?Sized + Element {}
 
 impl<'arr, 'mcx, T> IntoIterator for &'arr FlatArray<'mcx, T>
 where

@@ -287,6 +287,34 @@ impl<'a> NullBitmap<'a> {
         let tail = (rest != 0).then(|| self.bytes[whole] | !((1u8 << rest) - 1));
         (&self.bytes[..whole], tail)
     }
+
+    /// Count valid (set) bits in `0..nbits`.
+    ///
+    /// # Panics
+    /// Panics if `nbits > self.len`.
+    #[inline]
+    pub(crate) fn count_valid_before(&self, nbits: usize) -> usize {
+        assert!(nbits <= self.len);
+        let (whole, rest) = (nbits / 8, nbits % 8);
+        let mut count = 0usize;
+        let mut chunks = self.bytes[..whole].chunks_exact(8);
+        for chunk in &mut chunks {
+            count += u64::from_le_bytes(chunk.try_into().unwrap()).count_ones() as usize;
+        }
+        for &byte in chunks.remainder() {
+            count += byte.count_ones() as usize;
+        }
+        if rest != 0 {
+            count += (self.bytes[whole] & ((1u8 << rest) - 1)).count_ones() as usize;
+        }
+        count
+    }
+
+    /// Count valid (set) bits across all `self.len` elements.
+    #[inline]
+    pub(crate) fn count_valid(&self) -> usize {
+        self.count_valid_before(self.len)
+    }
 }
 
 impl NullLayout<usize> for NullBitmap<'_> {
@@ -310,8 +338,7 @@ impl NullLayout<usize> for NullBitmap<'_> {
 
     #[inline]
     fn count_nulls(&self) -> usize {
-        let (bytes, tail) = self.bytes_and_tail();
-        bytes.iter().chain(&tail).map(|byte| byte.count_zeros() as usize).sum()
+        self.len - self.count_valid()
     }
 }
 
@@ -504,5 +531,39 @@ mod tests {
     fn null_bitmap_needs_a_byte_for_every_eight_elements() {
         assert!(NullBitmap::new(&[u8::MAX], 9).is_none());
         assert!(NullBitmap::new(&[u8::MAX, u8::MAX], 9).is_some());
+    }
+
+    #[test]
+    fn null_bitmap_count_valid_across_u64_chunks() {
+        // 135 elements => 16 whole bytes (two u64 chunks) + 7 trailing bits in byte 16.
+        let mut bytes = [0u8; 17];
+        // Chunk 0 (elements 0..64): alternating bits (32 valid)
+        bytes[..8].fill(0b1010_1010);
+        // Chunk 1 (elements 64..128): all valid (64 valid)
+        bytes[8..16].fill(u8::MAX);
+        // Tail byte (elements 128..135): 3 valid bits in low 7 bits, bit 7 set (must be ignored)
+        bytes[16] = 0b1010_1010;
+
+        let bitmap = NullBitmap::new(&bytes, 135).unwrap();
+        assert_eq!(bitmap.count_valid_before(0), 0);
+        assert_eq!(bitmap.count_valid_before(8), 4);
+        assert_eq!(bitmap.count_valid_before(64), 32);
+        assert_eq!(bitmap.count_valid_before(67), 35);
+        assert_eq!(bitmap.count_valid_before(128), 96);
+        assert_eq!(bitmap.count_valid_before(132), 98);
+        assert_eq!(bitmap.count_valid(), 99);
+        assert_eq!(bitmap.count_nulls(), 135 - 99);
+
+        for idx in 0..=135 {
+            let expected = (0..idx).filter(|&i| bitmap.is_valid(i).unwrap()).count();
+            assert_eq!(bitmap.count_valid_before(idx), expected, "mismatch at idx={idx}");
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn null_bitmap_count_valid_before_rejects_oob() {
+        let bitmap = NullBitmap::new(&[u8::MAX], 5).unwrap();
+        let _ = bitmap.count_valid_before(6);
     }
 }

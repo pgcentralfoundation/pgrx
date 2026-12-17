@@ -232,23 +232,53 @@ impl RawArray {
         unsafe { pg_sys::ARR_HASNULL!(self.ptr.as_ptr()) }
     }
 
+    #[inline]
+    fn null_bitmap_bytes_with_len(&self, nelems: usize) -> Option<NonNull<[u8]>> {
+        // SAFETY: Construction requires a live initialized ArrayType header and valid
+        // dimensions. The macro reads the header and computes a raw pointer with
+        // wrapping offsets or returns NULL; callers establish readable bitmap bounds.
+        let nulls = unsafe { pg_sys::ARR_NULLBITMAP!(self.ptr.as_ptr()).get() };
+        if nulls.is_null() {
+            return None;
+        }
+        // `nelems` comes from `self.len()`, which bounds the element count by MaxArraySize,
+        // so C int conversion and BITMAPLEN's addition fit.
+        // SAFETY: BITMAPLEN reads no memory. Where it is a guarded native call, the guard
+        // panics off the backend thread.
+        #[allow(unused_unsafe, reason = "BITMAPLEN is pure where it is a macro or translated")]
+        let len = unsafe { pg_sys::BITMAPLEN!(nelems as libc::c_int).get() } as usize;
+
+        // SAFETY: `nulls` was checked non-null above.
+        Some(unsafe { NonNull::new_unchecked(ptr::slice_from_raw_parts_mut(nulls, len)) })
+    }
+
     /// The null bitmap's bytes, or `None` when the array has no bitmap. This only computes a
     /// pointer, so it needs no exclusive borrow; [RawArray::nulls] adds that for callers that
     /// write through the result.
     #[inline]
     fn null_bitmap_bytes(&self) -> Option<NonNull<[u8]>> {
-        // SAFETY: Construction requires a live initialized ArrayType header and valid
-        // dimensions. The macro reads the header and computes a raw pointer with
-        // wrapping offsets or returns NULL; callers establish readable bitmap bounds.
+        // Avoid calling `self.len()` when `ARR_NULLBITMAP` is NULL.
         let nulls = unsafe { pg_sys::ARR_NULLBITMAP!(self.ptr.as_ptr()).get() };
-        // len() bounds the element count by MaxArraySize, so C int conversion and
-        // BITMAPLEN's addition fit. The C operation also handles the empty bitmap.
-        // SAFETY: BITMAPLEN reads no memory. Where it is a guarded native call, the guard
-        // panics off the backend thread.
-        #[allow(unused_unsafe, reason = "BITMAPLEN is pure where it is a macro or translated")]
-        let len = unsafe { pg_sys::BITMAPLEN!(self.len() as libc::c_int).get() } as usize;
+        if nulls.is_null() {
+            return None;
+        }
+        self.null_bitmap_bytes_with_len(self.len())
+    }
 
-        NonNull::new(ptr::slice_from_raw_parts_mut(nulls, len))
+    /// The null bitmap, borrowing the array's memory for `'a`, or `None` when the array has
+    /// no bitmap and so no nulls, using a precomputed `nelems == self.len()`.
+    ///
+    /// # Safety
+    ///
+    /// - `nelems` must equal `self.len()`.
+    /// - The array's memory must stay alive, and its bitmap unmodified, for `'a`.
+    #[inline]
+    pub(crate) unsafe fn null_bitmap_with_len<'a>(&self, nelems: usize) -> Option<NullBitmap<'a>> {
+        let bytes = self.null_bitmap_bytes_with_len(nelems)?;
+        // SAFETY: Construction makes the bitmap readable for its BITMAPLEN bytes, and the
+        // caller keeps those bytes alive and unmodified for 'a.
+        let bytes = unsafe { bytes.as_ref() };
+        Some(NullBitmap::new(bytes, nelems).expect("BITMAPLEN covers every element"))
     }
 
     /// The null bitmap, borrowing the array's memory for `'a`, or `None` when the array has
@@ -258,11 +288,12 @@ impl RawArray {
     ///
     /// The array's memory must stay alive, and its bitmap unmodified, for `'a`.
     pub(crate) unsafe fn null_bitmap<'a>(&self) -> Option<NullBitmap<'a>> {
-        let bytes = self.null_bitmap_bytes()?;
-        // SAFETY: Construction makes the bitmap readable for its BITMAPLEN bytes, and the
-        // caller keeps those bytes alive and unmodified for 'a.
-        let bytes = unsafe { bytes.as_ref() };
-        Some(NullBitmap::new(bytes, self.len()).expect("BITMAPLEN covers every element"))
+        // Avoid computing `self.len()` when `ARR_NULLBITMAP` is NULL.
+        let nulls = unsafe { pg_sys::ARR_NULLBITMAP!(self.ptr.as_ptr()).get() };
+        if nulls.is_null() {
+            return None;
+        }
+        unsafe { self.null_bitmap_with_len(self.len()) }
     }
 
     /** Oxidized form of [ARR_NULLBITMAP(ArrayType*)][ARR_NULLBITMAP]

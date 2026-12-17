@@ -171,6 +171,70 @@ fn new_array<'cx>(memcx: &'cx MemCx<'cx>) -> PBox<'cx, FlatArray<'cx, i32>> {
     array
 }
 
+#[pg_extern]
+fn borrow_get_i16(arr: &FlatArray<'_, i16>, idx: i64) -> Option<Option<i16>> {
+    usize::try_from(idx).ok().and_then(|i| arr.get(i).map(|v| v.into_option().copied()))
+}
+
+#[pg_extern]
+fn borrow_get_i32(arr: &FlatArray<'_, i32>, idx: i64) -> Option<Option<i32>> {
+    usize::try_from(idx).ok().and_then(|i| arr.get(i).map(|v| v.into_option().copied()))
+}
+
+#[pg_extern]
+fn borrow_get_i64(arr: &FlatArray<'_, i64>, idx: i64) -> Option<Option<i64>> {
+    usize::try_from(idx).ok().and_then(|i| arr.get(i).map(|v| v.into_option().copied()))
+}
+
+#[pg_extern]
+fn borrow_get_f64(arr: &FlatArray<'_, f64>, idx: i64) -> Option<Option<f64>> {
+    usize::try_from(idx).ok().and_then(|i| arr.get(i).map(|v| v.into_option().copied()))
+}
+
+#[pg_extern]
+fn borrow_get_bool(arr: &FlatArray<'_, bool>, idx: i64) -> Option<Option<bool>> {
+    usize::try_from(idx).ok().and_then(|i| arr.get(i).map(|v| v.into_option().copied()))
+}
+
+#[pg_extern]
+fn borrow_iter_non_null_bool(arr: &FlatArray<'_, bool>) -> Vec<bool> {
+    arr.iter_non_null().copied().collect()
+}
+
+#[pg_extern]
+fn borrow_iter_non_null_i64(arr: &FlatArray<'_, i64>) -> Vec<i64> {
+    arr.iter_non_null().copied().collect()
+}
+
+#[pg_extern]
+fn borrow_iter_non_null_f64(arr: &FlatArray<'_, f64>) -> Vec<f64> {
+    arr.iter_non_null().copied().collect()
+}
+
+#[pg_extern]
+fn borrow_validate_timetz_array(arr: &FlatArray<'_, pgrx::datum::TimeWithTimeZone>) -> bool {
+    let via_get: Vec<_> =
+        (0..arr.nelems()).map(|i| arr.get(i).unwrap().into_option().copied()).collect();
+    let via_iter: Vec<_> = arr.iter().map(|v| v.into_option().copied()).collect();
+    let via_non_null: Vec<_> = arr.iter_non_null().copied().collect();
+    let expected_non_null: Vec<_> = via_iter.iter().flatten().copied().collect();
+    via_get == via_iter && via_non_null == expected_non_null && arr.get(arr.nelems()).is_none()
+}
+
+#[pg_extern]
+fn borrow_validate_cstring_get_and_non_null(arr: &FlatArray<'_, CStr>) -> bool {
+    let via_get: Vec<_> = (0..arr.nelems())
+        .map(|i| arr.get(i).unwrap().into_option().map(|c| c.to_owned()))
+        .collect();
+    let via_iter: Vec<_> = arr.iter().map(|v| v.into_option().map(|c| c.to_owned())).collect();
+    let via_non_null: Vec<_> = arr.iter_non_null().map(|c| c.to_owned()).collect();
+    let expected_non_null: Vec<_> = via_iter.iter().flatten().cloned().collect();
+    via_get == via_iter
+        && via_non_null == expected_non_null
+        && arr.get(arr.nelems()).is_none()
+        && arr.get(usize::MAX).is_none()
+}
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {
@@ -399,6 +463,262 @@ mod tests {
     fn borrow_test_cstring_array() -> Result<(), pgrx::spi::Error> {
         let strings = Spi::get_one::<bool>("SELECT borrow_validate_cstring_array(ARRAY['one', 'two', NULL, 'four', 'five', NULL, 'seven', NULL, NULL]::cstring[])")?.expect("datum was NULL");
         assert_eq!(strings, true);
+        Ok(())
+    }
+
+    #[pg_test]
+    fn borrow_test_fixed_scalars_get_and_iter_non_null() -> Result<(), pgrx::spi::Error> {
+        // Null-free fixed-size scalars: i16, i32, i64, f64, bool
+        assert_eq!(
+            Spi::get_one::<i16>("SELECT borrow_get_i16(ARRAY[10, 20, 30]::int2[], 2)")?,
+            Some(30)
+        );
+        assert_eq!(
+            Spi::get_one::<i16>("SELECT borrow_get_i16(ARRAY[10, 20, 30]::int2[], 3)")?,
+            None
+        );
+        assert_eq!(
+            Spi::get_one::<i32>("SELECT borrow_get_i32(ARRAY[1, 2, 3, 4]::int4[], 0)")?,
+            Some(1)
+        );
+        assert_eq!(
+            Spi::get_one::<i32>("SELECT borrow_get_i32(ARRAY[1, 2, 3, 4]::int4[], 4)")?,
+            None
+        );
+        assert_eq!(
+            Spi::get_one::<i64>("SELECT borrow_get_i64(ARRAY[100, 200]::int8[], 1)")?,
+            Some(200)
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<i64>>("SELECT borrow_iter_non_null_i64(ARRAY[100, 200]::int8[])")?,
+            Some(vec![100, 200])
+        );
+        assert_eq!(
+            Spi::get_one::<f64>("SELECT borrow_get_f64(ARRAY[1.5, 2.5, 3.5]::float8[], 1)")?,
+            Some(2.5)
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<f64>>(
+                "SELECT borrow_iter_non_null_f64(ARRAY[1.5, 2.5, 3.5]::float8[])"
+            )?,
+            Some(vec![1.5, 2.5, 3.5])
+        );
+        assert_eq!(
+            Spi::get_one::<bool>("SELECT borrow_get_bool(ARRAY[true, false, true]::bool[], 1)")?,
+            Some(false)
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<bool>>(
+                "SELECT borrow_iter_non_null_bool(ARRAY[true, false, true]::bool[])"
+            )?,
+            Some(vec![true, false, true])
+        );
+
+        // Nullable patterns: start, middle, end, all-null, and bitmap-with-no-nulls
+        assert_eq!(
+            Spi::get_one::<i32>(
+                "SELECT borrow_get_i32(ARRAY[NULL, 10, NULL, 20, NULL]::int4[], 0)"
+            )?,
+            None
+        );
+        assert_eq!(
+            Spi::get_one::<i32>(
+                "SELECT borrow_get_i32(ARRAY[NULL, 10, NULL, 20, NULL]::int4[], 1)"
+            )?,
+            Some(10)
+        );
+        assert_eq!(
+            Spi::get_one::<i32>(
+                "SELECT borrow_get_i32(ARRAY[NULL, 10, NULL, 20, NULL]::int4[], 3)"
+            )?,
+            Some(20)
+        );
+        assert_eq!(
+            Spi::get_one::<i32>(
+                "SELECT borrow_get_i32(ARRAY[NULL, 10, NULL, 20, NULL]::int4[], 4)"
+            )?,
+            None
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<i32>>(
+                "SELECT borrow_arr_into_vec(ARRAY[NULL, 10, NULL, 20, NULL]::int4[])"
+            )?,
+            Some(vec![10, 20])
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<i32>>(
+                "SELECT borrow_arr_into_vec(ARRAY[NULL, NULL, NULL]::int4[])"
+            )?,
+            Some(vec![])
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<i32>>(
+                "SELECT borrow_arr_into_vec(array_remove(ARRAY[1, NULL, 2, 3], NULL))"
+            )?,
+            Some(vec![1, 2, 3])
+        );
+
+        // Empty arrays
+        assert_eq!(Spi::get_one::<i32>("SELECT borrow_get_i32(ARRAY[]::int4[], 0)")?, None);
+        assert_eq!(
+            Spi::get_one::<Vec<i32>>("SELECT borrow_arr_into_vec(ARRAY[]::int4[])")?,
+            Some(vec![])
+        );
+
+        // Multidimensional arrays (null-free and nullable)
+        assert_eq!(
+            Spi::get_one::<i32>("SELECT borrow_get_i32('{{1,2,3},{4,5,6}}'::int4[], 4)")?,
+            Some(5)
+        );
+        assert_eq!(
+            Spi::get_one::<i32>("SELECT borrow_get_i32('{{1,2,3},{4,5,6}}'::int4[], 6)")?,
+            None
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<i32>>("SELECT borrow_arr_into_vec('{{1,2,3},{4,5,6}}'::int4[])")?,
+            Some(vec![1, 2, 3, 4, 5, 6])
+        );
+        assert_eq!(
+            Spi::get_one::<i32>("SELECT borrow_get_i32('{{NULL,2},{3,NULL},{5,6}}'::int4[], 2)")?,
+            Some(3)
+        );
+        assert_eq!(
+            Spi::get_one::<Vec<i32>>(
+                "SELECT borrow_arr_into_vec('{{NULL,2},{3,NULL},{5,6}}'::int4[])"
+            )?,
+            Some(vec![2, 3, 5, 6])
+        );
+
+        // TimeWithTimeZone (12-byte typlen, 8-byte typalign => 16-byte stride)
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT borrow_validate_timetz_array(ARRAY['12:00:00+00'::timetz, NULL, '13:30:00+02'::timetz])"
+            )?,
+            Some(true)
+        );
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT borrow_validate_timetz_array(ARRAY['12:00:00+00'::timetz, '13:30:00+02'::timetz])"
+            )?,
+            Some(true)
+        );
+
+        // Variable-length CStr: empty, null-free, nullable (start/middle/end), all-null
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT borrow_validate_cstring_get_and_non_null(ARRAY[]::cstring[])"
+            )?,
+            Some(true)
+        );
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT borrow_validate_cstring_get_and_non_null(ARRAY['alpha', 'beta', 'gamma']::cstring[])"
+            )?,
+            Some(true)
+        );
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT borrow_validate_cstring_get_and_non_null(ARRAY[NULL, 'a', NULL, 'bc', NULL]::cstring[])"
+            )?,
+            Some(true)
+        );
+        assert_eq!(
+            Spi::get_one::<bool>(
+                "SELECT borrow_validate_cstring_get_and_non_null(ARRAY[NULL, NULL]::cstring[])"
+            )?,
+            Some(true)
+        );
+        Ok(())
+    }
+
+    #[pg_test]
+    fn borrow_test_iter_nth_and_large_bitmap() -> Result<(), pgrx::spi::Error> {
+        // Large array (> 64 elements, spanning multiple u64 bitmap words) + ArrayIter::nth / len
+        memcx::current_context(|memcx| {
+            let mut arr = FlatArray::<i64>::new_zeroed_in([3, 50], false, memcx).unwrap();
+            for (i, slot) in arr.as_non_null_slice_mut().unwrap().iter_mut().enumerate() {
+                *slot = (i as i64) * 7;
+            }
+            assert_eq!(arr.get(0), Some(Nullable::Valid(&0)));
+            assert_eq!(arr.get(149), Some(Nullable::Valid(&(149 * 7))));
+            assert_eq!(arr.get(150), None);
+            assert_eq!(arr.get(usize::MAX), None);
+
+            let mut it = arr.iter();
+            assert_eq!(it.len(), 150);
+            assert_eq!(it.nth(69), Some(Nullable::Valid(&(69 * 7))));
+            assert_eq!(it.len(), 80);
+            assert_eq!(it.next(), Some(Nullable::Valid(&(70 * 7))));
+            assert_eq!(it.nth(100), None);
+            assert_eq!(it.len(), 0);
+
+            let mut non_null_it = arr.iter_non_null();
+            assert_eq!(non_null_it.nth(140), Some(&(140 * 7)));
+            assert_eq!(non_null_it.next(), Some(&(141 * 7)));
+            assert_eq!(non_null_it.count(), 8);
+
+            // Empty FlatArray::new_empty
+            let empty = FlatArray::<i32>::new_empty(memcx).unwrap();
+            assert_eq!(empty.get(0), None);
+            assert_eq!(empty.iter().len(), 0);
+            assert_eq!(empty.iter_non_null().count(), 0);
+
+            // All-null FlatArray::new_zeroed_in(..., true)
+            let all_null = FlatArray::<i32>::new_zeroed_in([135], true, memcx).unwrap();
+            assert!(all_null.contains_nulls());
+            assert!(matches!(all_null.get(0), Some(Nullable::Null)));
+            assert!(matches!(all_null.get(134), Some(Nullable::Null)));
+            assert!(all_null.get(135).is_none());
+            assert_eq!(all_null.iter_non_null().count(), 0);
+        });
+
+        // Multi-word (> 64 elems) nullable SQL array parity across get / iter / iter_non_null / nth
+        let ok = Spi::get_one::<bool>(
+            "SELECT borrow_get_i32(a, 0) IS NULL
+                AND borrow_get_i32(a, 1) = 2
+                AND borrow_get_i32(a, 64) = 65
+                AND borrow_get_i32(a, 126) IS NULL
+                AND borrow_get_i32(a, 127) = 128
+                AND borrow_get_i32(a, 134) = 135
+                AND borrow_get_i32(a, 135) IS NULL
+                AND cardinality(borrow_arr_into_vec(a)) = 90
+             FROM (
+                SELECT array_agg(CASE WHEN i % 3 = 1 THEN NULL ELSE i END)::int4[] AS a
+                FROM generate_series(1, 135) AS i
+             ) s",
+        )?;
+        assert_eq!(ok, Some(true));
+
+        // Verify ArrayIter::nth across nulls leaves subsequent next() aligned
+        Spi::connect(|client| {
+            let datum = client
+                .select(
+                    "SELECT array_agg(CASE WHEN i % 3 = 1 THEN NULL ELSE i END)::int4[] FROM generate_series(1, 135) AS i",
+                    None,
+                    &[],
+                )?
+                .first()
+                .get_datum_by_ordinal(1)?
+                .unwrap();
+            let detoasted = unsafe { pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr()) };
+            let flat: &FlatArray<'_, i32> = unsafe {
+                <FlatArray<'_, i32> as pgrx::datum::BorrowDatum>::point_from(
+                    core::ptr::NonNull::new(detoasted.cast()).unwrap(),
+                )
+                .as_ref()
+            };
+            let mut it = flat.iter();
+            assert_eq!(it.len(), 135);
+            assert!(matches!(it.nth(0), Some(Nullable::Null)));
+            assert_eq!(it.next(), Some(Nullable::Valid(&2)));
+            assert_eq!(it.nth(63), Some(Nullable::Valid(&66)));
+            assert!(matches!(it.next(), Some(Nullable::Null)));
+            assert_eq!(it.nth(66), Some(Nullable::Valid(&134)));
+            assert_eq!(it.next(), Some(Nullable::Valid(&135)));
+            assert_eq!(it.next(), None);
+            unsafe { pg_sys::pfree(detoasted.cast()) };
+            Ok::<(), pgrx::spi::Error>(())
+        })?;
         Ok(())
     }
 
