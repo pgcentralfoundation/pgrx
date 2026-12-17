@@ -31,6 +31,8 @@ pub(crate) struct ObjectRef {
     /// A routine's argument types, or `None` if the statement has no argument list. `DROP FUNCTION
     /// f` is legal and applies to whichever overload exists.
     pub(crate) args: Option<Vec<String>>,
+    /// Whether the statement carried `IF NOT EXISTS` (only meaningful for `CREATE`).
+    pub(crate) if_not_exists: bool,
 }
 
 impl ObjectRef {
@@ -41,6 +43,16 @@ impl ObjectRef {
                 (Some(a), Some(b)) => a == b,
                 _ => true,
             }
+    }
+
+    /// Two `CREATE SCHEMA IF NOT EXISTS <name>` guards commute safely across fragments.
+    pub(crate) fn commutes_with(&self, other: &ObjectRef) -> bool {
+        self.kind == "SCHEMA"
+            && self.verb == Verb::Create
+            && self.if_not_exists
+            && other.kind == "SCHEMA"
+            && other.verb == Verb::Create
+            && other.if_not_exists
     }
 }
 
@@ -57,6 +69,11 @@ impl fmt::Display for ObjectRef {
 /// Finds the objects each top-level statement in `sql` creates, alters or drops.
 pub(crate) fn touched_objects(sql: &str) -> Vec<ObjectRef> {
     lex_statements(sql).iter().flat_map(|tokens| parse_statement(tokens)).collect()
+}
+
+/// Reports whether `sql` contains any SQL statements outside comments and psql meta-commands.
+pub(crate) fn has_sql_statements(sql: &str) -> bool {
+    !lex_statements(sql).is_empty()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,7 +412,10 @@ fn parse_statement(tokens: &[Token]) -> Vec<ObjectRef> {
     };
 
     cursor.eat_word("concurrently");
-    let _ = cursor.eat_words(&["if", "not", "exists"]) || cursor.eat_words(&["if", "exists"]);
+    let if_not_exists = cursor.eat_words(&["if", "not", "exists"]);
+    if !if_not_exists {
+        cursor.eat_words(&["if", "exists"]);
+    }
     cursor.eat_word("only");
 
     let mut objects = Vec::new();
@@ -409,7 +429,7 @@ fn parse_statement(tokens: &[Token]) -> Vec<ObjectRef> {
             let args = matches!(kind, "AGGREGATE" | "FUNCTION" | "PROCEDURE")
                 .then(|| cursor.routine_args())
                 .flatten();
-            objects.push(ObjectRef { verb, kind, name, args });
+            objects.push(ObjectRef { verb, kind, name, args, if_not_exists });
 
             // Only `DROP` takes a list of objects.
             if verb != Verb::Drop || !cursor.eat_punct(',') {
@@ -422,7 +442,13 @@ fn parse_statement(tokens: &[Token]) -> Vec<ObjectRef> {
     if matches!(kind, "INDEX" | "TRIGGER") && cursor.skip_past_word("on") {
         cursor.eat_word("only");
         if let Some(name) = cursor.name() {
-            objects.push(ObjectRef { verb: Verb::Alter, kind: "TABLE", name, args: None });
+            objects.push(ObjectRef {
+                verb: Verb::Alter,
+                kind: "TABLE",
+                name,
+                args: None,
+                if_not_exists: false,
+            });
         }
     }
 
@@ -692,6 +718,23 @@ mod tests {
         for sql in ["CREATE TABLE 'a", "/* a", "$$ a", "\"a", "CREATE FUNCTION f(", "@", "$"] {
             touched_objects(sql);
         }
+    }
+
+    #[test]
+    fn detects_sql_statements_and_commuting_schema_guards() {
+        assert!(!has_sql_statements(
+            "\\echo Use \"ALTER EXTENSION e UPDATE TO '1.0'\" to load this file. \\quit\n-- comment\n/* block */\n"
+        ));
+        assert!(has_sql_statements("SELECT 1;"));
+        assert!(has_sql_statements("DO $$ BEGIN PERFORM 1; END $$;"));
+
+        let guard_a = only("CREATE SCHEMA IF NOT EXISTS pdb;");
+        let guard_b = only("CREATE SCHEMA IF NOT EXISTS pdb;");
+        let plain = only("CREATE SCHEMA pdb;");
+        let table = only("CREATE TABLE IF NOT EXISTS pdb (id int);");
+        assert!(guard_a.commutes_with(&guard_b));
+        assert!(!guard_a.commutes_with(&plain));
+        assert!(!guard_a.commutes_with(&table));
     }
 
     #[test]

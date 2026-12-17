@@ -3,6 +3,7 @@
 //LICENSE All rights reserved.
 //LICENSE
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
+use super::sql;
 use super::version::UpgradeScript;
 use eyre::{Context, eyre};
 use regex::Regex;
@@ -58,6 +59,88 @@ pub(crate) struct MigrationFragment {
     pub(crate) sql_content: String,
 }
 
+/// A `-- Fragment: <filename>` section parsed out of an assembled upgrade script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShippedFragment {
+    pub(crate) filename: String,
+    pub(crate) sql_content: String,
+}
+
+/// Structure of an assembled `<ext>--<prev>--<target>.sql` script on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParsedScript {
+    /// Contains no SQL statements (only comments, whitespace, and `\echo` guards).
+    Empty,
+    /// Assembled solely from `-- Fragment: <filename>` sections.
+    Fragments(Vec<ShippedFragment>),
+    /// Contains SQL statements outside `-- Fragment: <filename>` sections.
+    Opaque { raw_sql: String },
+}
+
+fn is_banner_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed
+        .strip_prefix("-- ")
+        .is_some_and(|rest| rest.len() >= 10 && rest.bytes().all(|b| b == b'='))
+}
+
+fn parse_fragment_marker(line: &str) -> Option<&str> {
+    line.strip_prefix(FRAGMENT_MARKER_PREFIX).map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn starts_fragment_header(lines: &[&str], index: usize) -> bool {
+    if parse_fragment_marker(lines[index]).is_some() {
+        return true;
+    }
+    is_banner_separator(lines[index])
+        && lines.get(index + 1).is_some_and(|next| parse_fragment_marker(next).is_some())
+}
+
+/// Parses an upgrade script into its `-- Fragment: <filename>` sections, or classifies it as empty
+/// or opaque if it has SQL outside fragment headers.
+pub(crate) fn parse_assembled_script(raw_sql: &str) -> ParsedScript {
+    let lines: Vec<&str> = raw_sql.lines().collect();
+    let mut i = 0;
+
+    let mut preamble = Vec::new();
+    while i < lines.len() && !starts_fragment_header(&lines, i) {
+        preamble.push(lines[i]);
+        i += 1;
+    }
+
+    if sql::has_sql_statements(&preamble.join("\n")) {
+        return ParsedScript::Opaque { raw_sql: raw_sql.to_string() };
+    }
+
+    if i == lines.len() {
+        return ParsedScript::Empty;
+    }
+
+    let mut fragments = Vec::new();
+    while i < lines.len() {
+        if is_banner_separator(lines[i]) {
+            i += 1;
+        }
+        let Some(filename) = lines.get(i).and_then(|line| parse_fragment_marker(line)) else {
+            break;
+        };
+        i += 1;
+        if lines.get(i).is_some_and(|line| is_banner_separator(line)) {
+            i += 1;
+        }
+
+        let body_start = i;
+        while i < lines.len() && !starts_fragment_header(&lines, i) {
+            i += 1;
+        }
+        let body = lines[body_start..i].join("\n");
+        let sql_content = body.trim().to_string();
+        fragments.push(ShippedFragment { filename: filename.to_string(), sql_content });
+    }
+
+    ParsedScript::Fragments(fragments)
+}
+
 /// Fragments already assembled into upgrade scripts in `sql/`.
 #[derive(Debug, Default)]
 pub(crate) struct ShippedFragments {
@@ -80,9 +163,7 @@ impl ShippedFragments {
 
     pub(crate) fn record_sql(&mut self, sql: &str, script_path: &Path) {
         for line in sql.lines() {
-            if let Some(filename) =
-                line.strip_prefix(FRAGMENT_MARKER_PREFIX).map(str::trim).filter(|s| !s.is_empty())
-            {
+            if let Some(filename) = parse_fragment_marker(line) {
                 self.ids.insert(parse_fragment_id(filename));
                 self.filenames
                     .entry(filename.to_string())
@@ -368,18 +449,54 @@ fn format_fragment_banner(filename: &str) -> String {
     format!("\n{sep}\n{marker}\n{sep}\n")
 }
 
+/// Formats an upgrade script from `(filename, sql)` fragment sections.
+pub(crate) fn assemble_sections<'a>(
+    extname: &str,
+    target_version: &str,
+    sections: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut content = format_echo_header(extname, target_version);
+    for (filename, sql_content) in sections {
+        content.push_str(&format_fragment_banner(filename));
+        content.push_str(sql_content.trim());
+        content.push('\n');
+    }
+    content
+}
+
 pub(crate) fn assemble_sql_content(
     extname: &str,
     target_version: &str,
     fragments: &[MigrationFragment],
 ) -> String {
-    let mut content = format_echo_header(extname, target_version);
-    for fragment in fragments {
-        content.push_str(&format_fragment_banner(&fragment.filename));
-        content.push_str(fragment.sql_content.trim());
-        content.push('\n');
+    assemble_sections(
+        extname,
+        target_version,
+        fragments.iter().map(|f| (f.filename.as_str(), f.sql_content.as_str())),
+    )
+}
+
+/// Copies an opaque upgrade script while updating its leading `\echo` guard for `target_version`.
+pub(crate) fn replace_echo_header(extname: &str, target_version: &str, raw_sql: &str) -> String {
+    let header = format_echo_header(extname, target_version);
+    let mut lines = raw_sql.lines().peekable();
+    while lines.peek().is_some_and(|line| line.trim().is_empty()) {
+        lines.next();
     }
-    content
+    let body = if lines.peek().is_some_and(|line| line.trim_start().starts_with("\\echo")) {
+        lines.next();
+        lines.collect::<Vec<_>>().join("\n")
+    } else {
+        raw_sql.to_string()
+    };
+    let trimmed_body = body.trim_start_matches('\n');
+    if trimmed_body.is_empty() {
+        header
+    } else if trimmed_body.ends_with('\n') {
+        format!("{header}\n{trimmed_body}")
+    } else {
+        format!("{header}\n{trimmed_body}\n")
+    }
 }
 
 #[cfg(test)]
@@ -521,5 +638,52 @@ SELECT 1;
         };
         let err = topological_sort_fragments(vec![f1, f2]).unwrap_err();
         assert!(err.to_string().contains("circular or unresolved dependency"));
+    }
+
+    #[test]
+    fn parses_empty_fragmented_and_opaque_scripts() {
+        assert_eq!(
+            parse_assembled_script(
+                "\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.26.1'\" to load this file. \\quit\n-- no changes\n"
+            ),
+            ParsedScript::Empty
+        );
+
+        let assembled = assemble_sections(
+            "my_ext",
+            "0.28.0",
+            [
+                ("7175.prox_not.sql", "CREATE FUNCTION f() RETURNS int;\n"),
+                ("7672.drop_old.sql", "DROP AGGREGATE IF EXISTS old_agg(bigint);\n"),
+            ],
+        );
+        assert_eq!(
+            parse_assembled_script(&assembled),
+            ParsedScript::Fragments(vec![
+                ShippedFragment {
+                    filename: "7175.prox_not.sql".to_string(),
+                    sql_content: "CREATE FUNCTION f() RETURNS int;".to_string(),
+                },
+                ShippedFragment {
+                    filename: "7672.drop_old.sql".to_string(),
+                    sql_content: "DROP AGGREGATE IF EXISTS old_agg(bigint);".to_string(),
+                },
+            ])
+        );
+
+        let opaque = "\
+\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.26.1'\" to load this file. \\quit
+DO $$ BEGIN PERFORM 1; END $$;
+-- Fragment: 5903.rename.sql
+SELECT 1;
+";
+        assert!(matches!(parse_assembled_script(opaque), ParsedScript::Opaque { .. }));
+
+        let rewritten = replace_echo_header("my_ext", "0.26.2", opaque);
+        assert!(rewritten.starts_with(
+            "\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.26.2'\" to load this file. \\quit\n"
+        ));
+        assert!(rewritten.contains("DO $$ BEGIN PERFORM 1; END $$;"));
+        assert!(!rewritten.contains("UPDATE TO '0.26.1'"));
     }
 }

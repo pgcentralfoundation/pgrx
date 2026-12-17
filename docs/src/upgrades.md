@@ -60,8 +60,8 @@ Consider fragments when:
   the stable branch assembles it into whatever patch release comes next.
 - **You want to try an upgrade before releasing.** `cargo pgrx install` assembles your fragments
   into a temporary upgrade script, so `ALTER EXTENSION ... UPDATE` works on a development database.
-- **You want CI to check upgrade SQL.** `cargo pgrx migrate check` catches cycles and missing
-  dependencies between fragments before they merge.
+- **You want CI to check upgrade SQL.** `cargo pgrx migrate check` catches cycles, missing
+  dependencies between fragments, and disconnected upgrade paths before they merge or ship.
 
 Fragments need version names `cargo-pgrx` can put in order: one to three numbers, with an optional
 pre-release suffix, like `1`, `1.2`, `1.2.3` or `1.2.3-rc.1`.

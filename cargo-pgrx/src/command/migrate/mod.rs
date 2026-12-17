@@ -10,6 +10,7 @@
 //! `[package.metadata.pgrx]`. Without that key nothing here touches the disk, and every `cargo pgrx`
 //! command behaves as if this module didn't exist.
 pub(crate) mod assemble;
+pub(crate) mod bridge;
 pub(crate) mod fragment;
 pub(crate) mod info;
 pub(crate) mod lint;
@@ -40,6 +41,7 @@ pub(crate) struct Migrate {
 #[derive(clap::Subcommand, Debug)]
 enum MigrateSubcommands {
     Assemble(assemble::Assemble),
+    Bridge(bridge::Bridge),
     Info(info::Info),
     #[clap(alias = "lint")]
     Check(lint::Check),
@@ -49,6 +51,7 @@ impl CommandExecute for Migrate {
     fn execute(self) -> eyre::Result<()> {
         match self.subcommand {
             MigrateSubcommands::Assemble(c) => c.execute(),
+            MigrateSubcommands::Bridge(c) => c.execute(),
             MigrateSubcommands::Info(c) => c.execute(),
             MigrateSubcommands::Check(c) => c.execute(),
         }
@@ -209,7 +212,11 @@ pub(crate) fn plan_unreleased_fragments(
         ));
     }
 
-    let shipped = fragment::ShippedFragments::from_scripts(&scripts)?;
+    let graph = version::MigrationGraph::from_scripts(&scripts);
+    let shipped = match graph.latest_target() {
+        Some(latest) => fragment::ShippedFragments::from_scripts(graph.ancestors_of(latest))?,
+        None => fragment::ShippedFragments::default(),
+    };
     let fragments = fragment::resolve_and_sort_fragments(raw_fragments, &shipped, &unreleased_dir)?;
 
     let current = current_version(manifest_path, cargo_flags)?;

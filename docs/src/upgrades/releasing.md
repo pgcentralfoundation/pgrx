@@ -103,17 +103,67 @@ To ship a fix from a `0.25.x` branch:
 2. Cherry-pick the commit to `0.25.x`. The fragment arrives unchanged, and it has to stay
    byte-for-byte identical on both branches.
 3. On `0.25.x`, set the patch version and run `cargo pgrx migrate assemble`, as for any release.
-4. On the main branch, copy the new script into `sql/` and delete the fragments it consumed.
-   `cargo pgrx migrate assemble` refuses to include them in the next release if you forget.
+4. On the main branch, copy the new script into `sql/`. While `0.25.x` is still the latest
+   release line, also delete the fragments it consumed from `sql/unreleased/` (`cargo pgrx migrate
+   assemble` refuses to include them in the next release if you forget). Once a newer minor line
+   such as `0.26.0` has already shipped, leave still-unreleased fragments on `main` alone and
+   bridge `0.25.x` onto the newer line as shown below.
 
 A fragment with a `depends-on` can only be backported once what it depends on is on that branch (in
 `sql/` or the unreleased directory); `cargo pgrx migrate check --upstream origin/main` rejects
-missing prerequisites as well as fragments that were edited or renamed during the cherry-pick. A
+missing prerequisites as well as fragments that were edited or renamed during the cherry-pick,
+including fragments that already shipped into an assembled script in `sql/` on `origin/main`. A
 [mixed fragment](./fragments.md#keeping-released-and-unreleased-changes-apart) can't be backported
 at all.
 
-If you release `0.25.7` after `0.26.0` is out, users on `0.25.7` need a script to `0.26.0` too.
-Nothing assembles that one for you, so write it by hand.
+### Bridging a Patch Release onto a Newer Minor
+
+If you release `0.25.7` after `0.26.0` is already out, `sql/` has `0.25.6 -> 0.25.7` and
+`0.25.6 -> 0.26.0`, leaving users on `0.25.7` with no upgrade path to `0.26.x`. Once
+`my_ext--0.25.6--0.25.7.sql` is in `sql/` alongside the `0.26.x` scripts, synthesize the bridge
+script:
+
+```console
+$ cargo pgrx migrate bridge --from 0.25.7 --dry-run
+Bridge: my_ext (0.25.7 -> 0.26.0, branched from 0.25.6)
+Output: /path/to/my_ext/sql/my_ext--0.25.7--0.26.0.sql
+Skipped (already applied): (1):
+  - 102.fix_vector.sql
+Included: (2):
+  - 101.add_custom_index.sql
+  - 105.alter_vector_proc.sql
+
+$ cargo pgrx migrate bridge --from 0.25.7
+    Bridging 0.25.7 -> 0.26.0 (branched from 0.25.6): 1 skipped, 2 included
+       Saved bridge upgrade script to sql/my_ext--0.25.7--0.26.0.sql
+```
+
+`migrate bridge` finds the nearest ancestor branch point `B` of `--from` that already reaches the
+newer upgrade line (`0.25.6` above), then:
+
+- If `--from` introduced no SQL changes since `B`, copies the shortest path from `B` to the
+  earliest release newer than `--from` (including copying a single hand-written script verbatim
+  with an updated `\echo` header).
+- Otherwise, walks forward along `B -> ... -> latest` to find the earliest release `T > --from`
+  (or the explicit `--to <VERSION>`) whose cumulative `-- Fragment:` sections since `B` contain
+  every fragment applied in `--from` with identical SQL, and writes only the remaining fragments.
+
+`migrate bridge` refuses when a bridge cannot be synthesized safely, so you can write it by hand
+instead:
+
+- A fragment applied in `--from` has not shipped in any release up to the target, or its SQL
+  differs from the newer line.
+- An involved script has SQL outside `-- Fragment:` sections when fragment subtraction or
+  multi-hop combination is required.
+- Skipping an already-applied fragment would invert the order of two fragments that touch the same
+  SQL object (commuting `CREATE SCHEMA IF NOT EXISTS` guards are allowed).
+- `--from` already has a path to the latest release (unless `--to` is passed), or the output script
+  already exists.
+
+Object-overlap checks use the same top-level SQL lexer as [`migrate check`](./ci.md#what-it-cant-see),
+so still verify synthesized bridge scripts with a real [`ALTER EXTENSION ... UPDATE` test](./testing.md).
+Run `cargo pgrx migrate check --check-graph` in CI or during release prep to catch unbridged
+maintenance releases before shipping.
 
 ## Releases with No Schema Changes
 
@@ -158,6 +208,10 @@ assembles fragments unless you pass `--no-assemble-unreleased`.
 }
 ```
 
-`cargo pgrx migrate assemble --json` prints the same plan after doing the work. Progress goes to
-stderr, so stdout is always valid JSON. `--output-dir` writes the script somewhere other than
-`sql/`, which suits a release job that doesn't commit to the branch.
+`cargo pgrx migrate assemble --json` prints the same plan after doing the work. `cargo pgrx
+migrate bridge --from <VERSION> --json` likewise prints its bridge plan (`from_version`,
+`to_version`, `branch_point`, `output_file`, `is_empty`, `skipped_fragments`,
+`included_fragments` and `copied_opaque`), and accepts `--sql-dir` and `--output-dir` so a release
+job can inspect a combined directory of scripts and write the bridge elsewhere. Progress goes to
+stderr for both commands, so stdout is always valid JSON. `--output-dir` writes the script
+somewhere other than `sql/`, which suits a release job that doesn't commit to the branch.

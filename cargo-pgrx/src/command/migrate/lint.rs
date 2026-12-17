@@ -5,11 +5,13 @@
 //LICENSE Use of this source code is governed by the MIT license that can be found in the LICENSE file.
 use super::MigrateContext;
 use super::fragment::{
-    FragmentId, MigrationFragment, ShippedFragments, load_fragments, prerequisites,
-    topological_sort_fragments, unresolved_dependencies,
+    FragmentId, MigrationFragment, ParsedScript, ShippedFragments, load_fragments,
+    parse_assembled_script, prerequisites, topological_sort_fragments, unresolved_dependencies,
 };
 use super::sql::{ObjectRef, Verb, touched_objects};
-use super::version::{existing_upgrade_scripts, upgrade_script_target};
+use super::version::{
+    ExtVersion, MigrationGraph, existing_upgrade_scripts, parse_upgrade_script_versions,
+};
 use crate::CommandExecute;
 use eyre::{Context, eyre};
 use owo_colors::OwoColorize;
@@ -56,6 +58,7 @@ impl fmt::Display for UpstreamRef {
     }
 }
 
+/// Validate migration fragments and the upgrade script graph
 #[derive(clap::Args, Debug)]
 #[clap(author)]
 pub(crate) struct Check {
@@ -71,13 +74,25 @@ pub(crate) struct Check {
     #[clap(long = "base", alias = "diff", value_name = "REF")]
     pub(crate) base: Option<BaseRef>,
 
-    /// Require every unreleased fragment to exist byte-for-byte identically on `<REF>` (e.g. `origin/main`)
+    /// Require every unreleased fragment to match `<REF>` (e.g. `origin/main`), either in the unreleased directory or already shipped in `sql/`
     #[clap(long, value_name = "REF")]
     pub(crate) upstream: Option<UpstreamRef>,
 
     /// Error if any fragment touches both released and unreleased objects, or unreleased objects from multiple prerequisite fragments
     #[clap(long)]
     pub(crate) deny_mixed_objects: bool,
+
+    /// Verify every non-prerelease version in `sql/` has an upgrade path to the latest target
+    #[clap(long)]
+    pub(crate) check_graph: bool,
+
+    /// Ignore versions older than `<VERSION>` when checking the upgrade graph
+    #[clap(long, value_name = "VERSION")]
+    pub(crate) min_version: Option<String>,
+
+    /// Require `<VERSION>` to have an upgrade path to the latest target in `sql/` (repeatable)
+    #[clap(long = "require-version", value_name = "VERSION")]
+    pub(crate) require_versions: Vec<String>,
 
     /// Diagnostic output format
     #[clap(long, value_enum, default_value_t = LintFormat::Text)]
@@ -101,6 +116,7 @@ enum LintRule {
     MixedObjects,
     UpstreamDivergence,
     ReleasedScriptModified,
+    UnreachableVersion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -185,7 +201,7 @@ fn modified_released_scripts(
         if filename.contains('/') {
             continue;
         }
-        let Some(target) = upgrade_script_target(filename, extname) else {
+        let Some((_, target)) = parse_upgrade_script_versions(filename, extname) else {
             continue;
         };
         let action = if status == "D" { "deleted" } else { "modified" };
@@ -201,10 +217,78 @@ fn modified_released_scripts(
     Ok(issues)
 }
 
-/// Verifies that every fragment in `fragments` exists at the same repository-relative path on
-/// `upstream` with identical bytes.
+/// Loads `-- Fragment: <filename>` sections from non-prerelease upgrade scripts in `<crate>/sql/`
+/// on `upstream`, mapping `filename -> (repo_script_path, trimmed_sql)`.
+fn upstream_shipped_fragments(
+    crate_dir: &Path,
+    extname: &str,
+    upstream: &UpstreamRef,
+) -> eyre::Result<BTreeMap<String, (String, String)>> {
+    let prefix_out = Command::new("git")
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(crate_dir)
+        .output()
+        .wrap_err("failed to determine repository-relative path for crate")?;
+    if !prefix_out.status.success() {
+        return Err(eyre!(
+            "git rev-parse --show-prefix failed: {}",
+            String::from_utf8_lossy(&prefix_out.stderr)
+        ));
+    }
+    let crate_prefix = String::from_utf8_lossy(&prefix_out.stdout);
+    let sql_prefix = format!("{}sql/", crate_prefix.trim());
+    let tree_spec = format!("{upstream}:{}", sql_prefix.trim_end_matches('/'));
+
+    let ls_out = Command::new("git")
+        .args(["ls-tree", "--full-tree", "--name-only", &tree_spec])
+        .current_dir(crate_dir)
+        .output()
+        .wrap_err_with(|| format!("failed to list `{tree_spec}` in git"))?;
+    if !ls_out.status.success() {
+        return Ok(BTreeMap::new());
+    }
+
+    let mut scripts: Vec<(ExtVersion, String)> = String::from_utf8_lossy(&ls_out.stdout)
+        .lines()
+        .filter_map(|name| {
+            let (prev, target) = parse_upgrade_script_versions(name, extname)?;
+            if prev.is_prerelease() || target.is_prerelease() {
+                return None;
+            }
+            Some((target, name.to_string()))
+        })
+        .collect();
+    scripts.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut shipped = BTreeMap::new();
+    for (_, filename) in scripts {
+        let repo_path = format!("{sql_prefix}{filename}");
+        let spec = format!("{upstream}:{repo_path}");
+        let blob_out = Command::new("git")
+            .args(["cat-file", "blob", &spec])
+            .current_dir(crate_dir)
+            .output()
+            .wrap_err_with(|| format!("failed to read `{spec}` from git"))?;
+        if !blob_out.status.success() {
+            continue;
+        }
+        let sql = String::from_utf8_lossy(&blob_out.stdout);
+        if let ParsedScript::Fragments(frags) = parse_assembled_script(&sql) {
+            for frag in frags {
+                shipped
+                    .entry(frag.filename)
+                    .or_insert_with(|| (repo_path.clone(), frag.sql_content));
+            }
+        }
+    }
+
+    Ok(shipped)
+}
+
+/// Verifies that every fragment in `fragments` exists with identical content on `upstream`, either
+/// in the unreleased directory or already assembled into a shipped upgrade script.
 fn upstream_divergences(
-    unreleased_dir: &Path,
+    context: &MigrateContext,
     fragments: &[MigrationFragment],
     upstream: &UpstreamRef,
 ) -> eyre::Result<Vec<DiagnosticIssue>> {
@@ -214,7 +298,7 @@ fn upstream_divergences(
 
     let prefix_out = Command::new("git")
         .args(["rev-parse", "--show-prefix"])
-        .current_dir(unreleased_dir)
+        .current_dir(&context.unreleased_dir)
         .output()
         .wrap_err("failed to determine repository-relative path for unreleased fragments")?;
     if !prefix_out.status.success() {
@@ -229,49 +313,148 @@ fn upstream_divergences(
     let mut ordered: Vec<&MigrationFragment> = fragments.iter().collect();
     ordered.sort_by(|a, b| a.filename.cmp(&b.filename));
 
+    let mut shipped_on_upstream: Option<BTreeMap<String, (String, String)>> = None;
     let mut issues = Vec::new();
     for fragment in ordered {
         let repo_path = format!("{prefix}{}", fragment.filename);
         let spec = format!("{upstream}:{repo_path}");
         let blob_out = Command::new("git")
             .args(["cat-file", "blob", &spec])
-            .current_dir(unreleased_dir)
+            .current_dir(&context.unreleased_dir)
             .output()
             .wrap_err_with(|| format!("failed to read `{spec}` from git"))?;
 
-        if !blob_out.status.success() {
-            issues.push(DiagnosticIssue {
-                file: fragment.path.clone(),
-                filename: fragment.filename.clone(),
-                rule: LintRule::UpstreamDivergence,
-                message: format!(
-                    "Fragment does not exist on `{upstream}` (`{repo_path}`); fragments on a release branch must keep the same filename as on `{upstream}`"
-                ),
-            });
+        if blob_out.status.success() {
+            let local_bytes = fs::read(&fragment.path)
+                .wrap_err_with(|| format!("failed to read `{}`", fragment.path.display()))?;
+            if blob_out.stdout != local_bytes {
+                issues.push(DiagnosticIssue {
+                    file: fragment.path.clone(),
+                    filename: fragment.filename.clone(),
+                    rule: LintRule::UpstreamDivergence,
+                    message: format!(
+                        "Fragment differs from `{upstream}` (`{repo_path}`); fragments sharing a filename with `{upstream}` must be byte-for-byte identical"
+                    ),
+                });
+            }
             continue;
         }
 
-        let local_bytes = fs::read(&fragment.path)
-            .wrap_err_with(|| format!("failed to read `{}`", fragment.path.display()))?;
-        if blob_out.stdout != local_bytes {
-            issues.push(DiagnosticIssue {
-                file: fragment.path.clone(),
-                filename: fragment.filename.clone(),
-                rule: LintRule::UpstreamDivergence,
-                message: format!(
-                    "Fragment differs from `{upstream}` (`{repo_path}`); fragments sharing a filename with `{upstream}` must be byte-for-byte identical"
-                ),
-            });
+        // A fragment backported to an older release branch after it already shipped on `upstream`
+        // will have moved from `unreleased/` into an assembled upgrade script on `upstream`.
+        let shipped = match shipped_on_upstream.as_ref() {
+            Some(map) => map,
+            None => {
+                let crate_dir = context.manifest_path.parent().unwrap_or_else(|| Path::new("."));
+                let loaded = upstream_shipped_fragments(crate_dir, &context.extname, upstream)?;
+                shipped_on_upstream.insert(loaded)
+            }
+        };
+        if let Some((script_path, shipped_sql)) = shipped.get(&fragment.filename) {
+            if shipped_sql.trim() != fragment.sql_content.trim() {
+                issues.push(DiagnosticIssue {
+                    file: fragment.path.clone(),
+                    filename: fragment.filename.clone(),
+                    rule: LintRule::UpstreamDivergence,
+                    message: format!(
+                        "Fragment differs from shipped fragment on `{upstream}` (`{script_path}`); backported fragments must match `{upstream}`"
+                    ),
+                });
+            }
+            continue;
         }
+
+        issues.push(DiagnosticIssue {
+            file: fragment.path.clone(),
+            filename: fragment.filename.clone(),
+            rule: LintRule::UpstreamDivergence,
+            message: format!(
+                "Fragment does not exist on `{upstream}` (`{repo_path}` or shipped in `sql/`); fragments on a release branch must keep the same filename as on `{upstream}`"
+            ),
+        });
     }
 
     Ok(issues)
 }
 
+struct GraphCheck {
+    check_sql_dir: bool,
+    min_version: Option<ExtVersion>,
+    require_versions: Vec<ExtVersion>,
+}
+
 struct LintConfig {
     deny_mixed_objects: bool,
+    graph: GraphCheck,
     base_ref: Option<BaseRef>,
     upstream_ref: Option<UpstreamRef>,
+}
+
+fn check_upgrade_graph(
+    sql_dir: &Path,
+    graph: &MigrationGraph<'_>,
+    check: &GraphCheck,
+) -> Vec<DiagnosticIssue> {
+    if !check.check_sql_dir && check.require_versions.is_empty() {
+        return Vec::new();
+    }
+
+    let min_version = check.min_version.as_ref();
+    let Some(latest) = graph.latest_target() else {
+        let mut issues = Vec::new();
+        let mut required: Vec<&ExtVersion> = check
+            .require_versions
+            .iter()
+            .filter(|v| !v.is_prerelease() && min_version.is_none_or(|min| *v >= min))
+            .collect();
+        required.sort();
+        required.dedup();
+        for version in required {
+            issues.push(DiagnosticIssue {
+                file: sql_dir.to_path_buf(),
+                filename: version.to_string(),
+                rule: LintRule::UnreachableVersion,
+                message: format!(
+                    "Required version `{version}` has no upgrade path because `{}` contains no released upgrade scripts",
+                    sql_dir.display()
+                ),
+            });
+        }
+        return issues;
+    };
+
+    let mut reported: BTreeSet<ExtVersion> = BTreeSet::new();
+    let mut issues = Vec::new();
+
+    if check.check_sql_dir {
+        for version in graph.unreachable_versions(latest, min_version) {
+            if reported.insert(version.clone()) {
+                issues.push(DiagnosticIssue {
+                    file: sql_dir.to_path_buf(),
+                    filename: version.to_string(),
+                    rule: LintRule::UnreachableVersion,
+                    message: format!(
+                        "Version `{version}` in `sql/` has no upgrade path to latest target `{latest}`"
+                    ),
+                });
+            }
+        }
+    }
+
+    for version in graph.unreachable_from(&check.require_versions, latest, min_version) {
+        if reported.insert(version.clone()) {
+            issues.push(DiagnosticIssue {
+                file: sql_dir.to_path_buf(),
+                filename: version.to_string(),
+                rule: LintRule::UnreachableVersion,
+                message: format!(
+                    "Required version `{version}` has no upgrade path to latest target `{latest}` in `sql/`"
+                ),
+            });
+        }
+    }
+
+    issues
 }
 
 /// For each fragment of a topologically sorted list, every fragment that is guaranteed to run
@@ -344,14 +527,18 @@ fn run_lint_checks(
     }
 
     let scripts = existing_upgrade_scripts(&context.sql_dir, &context.extname)?;
-    let shipped = ShippedFragments::from_scripts(
-        scripts.iter().filter(|script| !script.target.is_prerelease()),
-    )?;
+    let graph = MigrationGraph::from_scripts(&scripts);
+    let shipped = match graph.latest_target() {
+        Some(latest) => ShippedFragments::from_scripts(graph.ancestors_of(latest))?,
+        None => ShippedFragments::default(),
+    };
     let raw_fragments = load_fragments(&context.unreleased_dir)?;
 
     if let Some(ref upstream) = config.upstream_ref {
-        issues.extend(upstream_divergences(&context.unreleased_dir, &raw_fragments, upstream)?);
+        issues.extend(upstream_divergences(context, &raw_fragments, upstream)?);
     }
+
+    issues.extend(check_upgrade_graph(&context.sql_dir, &graph, &config.graph));
 
     issues.extend(lint_fragments(
         &context.unreleased_dir,
@@ -515,9 +702,19 @@ fn render_lint_diagnostics(issues: &[DiagnosticIssue], format: LintFormat) -> ey
 impl CommandExecute for Check {
     #[tracing::instrument(level = "error", skip(self))]
     fn execute(self) -> eyre::Result<()> {
+        if self.min_version.is_some() && !self.check_graph && self.require_versions.is_empty() {
+            eyre::bail!("`--min-version` requires `--check-graph` or `--require-version`");
+        }
         let context = MigrateContext::load(self.package.as_deref(), self.manifest_path.as_deref())?;
+        let min_version = self.min_version.as_deref().map(ExtVersion::from_arg).transpose()?;
+        let require_versions = self
+            .require_versions
+            .iter()
+            .map(|v| ExtVersion::from_arg(v))
+            .collect::<eyre::Result<Vec<_>>>()?;
         let config = LintConfig {
             deny_mixed_objects: self.deny_mixed_objects,
+            graph: GraphCheck { check_sql_dir: self.check_graph, min_version, require_versions },
             base_ref: self.base,
             upstream_ref: self.upstream,
         };

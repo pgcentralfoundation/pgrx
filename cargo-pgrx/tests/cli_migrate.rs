@@ -23,6 +23,7 @@ fn migrate_help_succeeds() {
     let (success, stdout, stderr) = run(&["pgrx", "migrate", "--help"]);
     assert!(success, "expected --help to succeed, stderr was: {stderr}");
     assert!(stdout.contains("assemble"), "expected assemble subcommand in help output");
+    assert!(stdout.contains("bridge"), "expected bridge subcommand in help output");
     assert!(stdout.contains("info"), "expected info subcommand in help output");
     assert!(stdout.contains("check"), "expected check subcommand in help output");
 }
@@ -56,7 +57,22 @@ fn migrate_check_help_succeeds() {
     assert!(stdout.contains("--base"), "expected --base in help");
     assert!(stdout.contains("--upstream"), "expected --upstream in help");
     assert!(stdout.contains("--deny-mixed-objects"), "expected --deny-mixed-objects in help");
+    assert!(stdout.contains("--check-graph"), "expected --check-graph in help");
+    assert!(stdout.contains("--min-version"), "expected --min-version in help");
+    assert!(stdout.contains("--require-version"), "expected --require-version in help");
     assert!(stdout.contains("--format"), "expected --format in help");
+}
+
+#[test]
+fn migrate_bridge_help_succeeds() {
+    let (success, stdout, stderr) = run(&["pgrx", "migrate", "bridge", "--help"]);
+    assert!(success, "expected bridge --help to succeed, stderr was: {stderr}");
+    assert!(stdout.contains("--from"), "expected --from in help");
+    assert!(stdout.contains("--to"), "expected --to in help");
+    assert!(stdout.contains("--sql-dir"), "expected --sql-dir in help");
+    assert!(stdout.contains("--output-dir"), "expected --output-dir in help");
+    assert!(stdout.contains("--dry-run"), "expected --dry-run in help");
+    assert!(stdout.contains("--json"), "expected --json in help");
 }
 
 #[test]
@@ -709,4 +725,154 @@ fn check_enforces_shipped_deps_upstream_identity_and_released_immutability() {
     let issues: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(issues[0]["rule"], "released_script_modified");
     assert!(issues[0]["message"].as_str().unwrap().contains("deleted"));
+}
+
+#[test]
+fn migrate_bridge_graph_checks_and_shipped_upstream_backport() {
+    let fixture = Fixture::new("0.28.1");
+    let repo = fixture.crate_dir.parent().unwrap().parent().unwrap();
+    git(repo, &["init", "-q", "-b", "main"]);
+
+    // Set up 0.27.1 -> 0.28.0 -> 0.28.1 and a dead-end 0.27.1 -> 0.27.2 (with a subset of 0.28.0).
+    let frag_a = "CREATE FUNCTION f_a() RETURNS int;\n";
+    let frag_b = "CREATE FUNCTION f_b() RETURNS int;\n";
+    let frag_c = "DROP FUNCTION IF EXISTS old_c();\n";
+    fixture
+        .sql(
+            "my_ext--0.27.0--0.27.1.sql",
+            "\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.27.1'\" to load this file. \\quit\n",
+        )
+        .sql(
+            "my_ext--0.27.1--0.27.2.sql",
+            &format!(
+                "\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.27.2'\" to load this file. \\quit\n\n\
+                 -- ============================================================================\n\
+                 -- Fragment: 200.b.sql\n\
+                 -- ============================================================================\n\
+                 {frag_b}"
+            ),
+        )
+        .sql(
+            "my_ext--0.27.1--0.28.0.sql",
+            &format!(
+                "\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.28.0'\" to load this file. \\quit\n\n\
+                 -- ============================================================================\n\
+                 -- Fragment: 100.a.sql\n\
+                 -- ============================================================================\n\
+                 {frag_a}\n\
+                 -- ============================================================================\n\
+                 -- Fragment: 200.b.sql\n\
+                 -- ============================================================================\n\
+                 {frag_b}\n\
+                 -- ============================================================================\n\
+                 -- Fragment: 300.c.sql\n\
+                 -- ============================================================================\n\
+                 {frag_c}"
+            ),
+        )
+        .sql(
+            "my_ext--0.28.0--0.28.1.sql",
+            "\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.28.1'\" to load this file. \\quit\n",
+        );
+
+    // `--min-version` without `--check-graph` or `--require-version` is rejected.
+    let (success, _, stderr) = fixture.migrate(&["check", "--min-version", "0.27.0"]);
+    assert!(!success, "--min-version alone must fail");
+    assert!(stderr.contains("--min-version"), "{stderr}");
+
+    // Dead-end 0.27.2 is caught by `--check-graph`.
+    let (success, stdout, _) = fixture.migrate(&["check", "--check-graph", "--format", "json"]);
+    assert!(!success, "dead-end 0.27.2 must fail --check-graph: {stdout}");
+    let issues: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(issues.as_array().unwrap().len(), 1);
+    assert_eq!(issues[0]["rule"], "unreachable_version");
+    assert_eq!(issues[0]["filename"], "0.27.2");
+
+    // Dry-run bridge inspects the plan without writing a file.
+    let (success, stdout, stderr) =
+        fixture.migrate(&["bridge", "--from", "0.27.2", "--dry-run", "--json"]);
+    assert!(success, "bridge dry-run should succeed: {stderr}\n{stdout}");
+    let plan: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(plan["from_version"], "0.27.2");
+    assert_eq!(plan["to_version"], "0.28.0");
+    assert_eq!(plan["branch_point"], "0.27.1");
+    assert_eq!(plan["skipped_fragments"], serde_json::json!(["200.b.sql"]));
+    assert_eq!(plan["included_fragments"], serde_json::json!(["100.a.sql", "300.c.sql"]));
+    assert!(!fixture.path("sql/my_ext--0.27.2--0.28.0.sql").exists());
+
+    // Materialize the bridge script and verify `--check-graph` + `--require-version` pass for 0.27.2.
+    let (success, stdout, stderr) = fixture.migrate(&["bridge", "--from", "0.27.2"]);
+    assert!(success, "bridge write should succeed: {stderr}\n{stdout}");
+    assert!(fixture.path("sql/my_ext--0.27.2--0.28.0.sql").exists());
+
+    let (success, stdout, stderr) = fixture.migrate(&[
+        "check",
+        "--check-graph",
+        "--require-version",
+        "0.27.0",
+        "--require-version",
+        "0.27.2",
+        "--require-version",
+        "0.28.1",
+    ]);
+    assert!(success, "graph should now be fully connected: {stderr}\n{stdout}");
+
+    // An absent required tag (`0.27.3`) is rejected by `--require-version`.
+    let (success, stdout, _) = fixture.migrate(&[
+        "check",
+        "--check-graph",
+        "--require-version",
+        "0.27.3",
+        "--format",
+        "json",
+    ]);
+    assert!(!success, "missing required version must fail: {stdout}");
+    let issues: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(issues[0]["rule"], "unreachable_version");
+    assert_eq!(issues[0]["filename"], "0.27.3");
+
+    // Verify assembling `0.28.1 -> 0.28.2` does NOT treat a fragment shipped only on a dead-end
+    // side branch (`0.27.2 -> 0.27.3`) as already applied on the `0.28.1` lineage.
+    fixture
+        .sql(
+            "my_ext--0.27.2--0.27.3.sql",
+            "\\echo Use \"ALTER EXTENSION my_ext UPDATE TO '0.27.3'\" to load this file. \\quit\n\n\
+             -- ============================================================================\n\
+             -- Fragment: 900.side_branch.sql\n\
+             -- ============================================================================\n\
+             CREATE FUNCTION side_fn() RETURNS void;\n",
+        )
+        .fragment("900.side_branch.sql", "CREATE FUNCTION side_fn() RETURNS void;\n");
+    let (success, stdout, stderr) = fixture.migrate(&["assemble", "0.28.2", "--dry-run", "--json"]);
+    assert!(
+        success,
+        "fragment from unbridged side branch must still assemble onto 0.28.2: {stderr}\n{stdout}"
+    );
+    fs::remove_file(fixture.path("sql/my_ext--0.27.2--0.27.3.sql")).unwrap();
+    fs::remove_file(fixture.path("sql/unreleased/900.side_branch.sql")).unwrap();
+
+    // Commit main's shipped scripts (note `100.a.sql` is in `my_ext--0.27.1--0.28.0.sql`, not in
+    // `sql/unreleased/`), then check out a release branch and backport `100.a.sql`.
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "main_released"]);
+    git(repo, &["checkout", "-q", "-b", "0.27.x"]);
+    fs::remove_file(fixture.path("sql/my_ext--0.27.1--0.28.0.sql")).unwrap();
+    fs::remove_file(fixture.path("sql/my_ext--0.27.2--0.28.0.sql")).unwrap();
+    fs::remove_file(fixture.path("sql/my_ext--0.28.0--0.28.1.sql")).unwrap();
+    fixture.fragment("100.a.sql", frag_a);
+
+    let (success, stdout, stderr) = fixture.migrate(&["check", "--upstream", "main"]);
+    assert!(
+        success,
+        "backporting a fragment already shipped on main should pass --upstream: {stderr}\n{stdout}"
+    );
+
+    // Editing the backported fragment so it diverges from main's shipped version must fail.
+    fixture.fragment("100.a.sql", "CREATE FUNCTION f_a() RETURNS text;\n");
+    let (success, stdout, _) =
+        fixture.migrate(&["check", "--upstream", "main", "--format", "json"]);
+    assert!(!success, "diverging from shipped fragment on main must fail: {stdout}");
+    let issues: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(issues[0]["rule"], "upstream_divergence");
+    assert!(issues[0]["message"].as_str().unwrap().contains("my_ext--0.27.1--0.28.0.sql"));
 }
