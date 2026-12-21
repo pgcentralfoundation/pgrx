@@ -8,6 +8,7 @@ use regex::{NoExpand, Regex};
 use semver::Version;
 use serde::{Serialize, Serializer};
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -86,17 +87,22 @@ impl Serialize for ExtVersion {
 }
 
 /// An `<ext>--<prev>--<target>.sql` script in the crate's `sql/` directory.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UpgradeScript {
+    pub(crate) prev: ExtVersion,
     pub(crate) target: ExtVersion,
     pub(crate) path: PathBuf,
 }
 
-/// Parses `<extname>--<prev>--<target>.sql` and returns `<target>` if it is an orderable version.
-pub(crate) fn upgrade_script_target(filename: &str, extname: &str) -> Option<ExtVersion> {
+/// Parses `<extname>--<prev>--<target>.sql` and returns `(prev, target)` if both are orderable
+/// versions.
+pub(crate) fn parse_upgrade_script_versions(
+    filename: &str,
+    extname: &str,
+) -> Option<(ExtVersion, ExtVersion)> {
     let prefix = format!("{extname}--");
-    let (_, target) = filename.strip_circumfix(&prefix, ".sql")?.rsplit_once("--")?;
-    ExtVersion::parse(target)
+    let (prev, target) = filename.strip_circumfix(&prefix, ".sql")?.rsplit_once("--")?;
+    Some((ExtVersion::parse(prev)?, ExtVersion::parse(target)?))
 }
 
 /// Finds the upgrade scripts in `sql_dir`, oldest target first.
@@ -115,20 +121,248 @@ pub(crate) fn existing_upgrade_scripts(
     let mut scripts = Vec::new();
     for entry in entries {
         let path = entry?.path();
-        let target = path
+        let versions = path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| upgrade_script_target(name, extname));
+            .and_then(|name| parse_upgrade_script_versions(name, extname));
 
-        if let Some(target) = target
+        if let Some((prev, target)) = versions
             && path.is_file()
         {
-            scripts.push(UpgradeScript { target, path });
+            scripts.push(UpgradeScript { prev, target, path });
         }
     }
 
-    scripts.sort_by(|a, b| a.target.cmp(&b.target));
+    scripts.sort_by(|a, b| a.target.cmp(&b.target).then_with(|| a.prev.cmp(&b.prev)));
     Ok(scripts)
+}
+
+/// Directed upgrade graph over released (non-prerelease) scripts in `sql/`.
+pub(crate) struct MigrationGraph<'a> {
+    forward: BTreeMap<&'a ExtVersion, Vec<&'a UpgradeScript>>,
+    reverse: BTreeMap<&'a ExtVersion, Vec<&'a UpgradeScript>>,
+    versions: BTreeSet<&'a ExtVersion>,
+    targets: BTreeSet<&'a ExtVersion>,
+}
+
+impl<'a> MigrationGraph<'a> {
+    /// Builds the upgrade graph from `scripts`, skipping prerelease edges because prereleases are
+    /// not part of the permanent upgrade chain.
+    pub(crate) fn from_scripts(scripts: &'a [UpgradeScript]) -> Self {
+        let mut forward: BTreeMap<&'a ExtVersion, Vec<&'a UpgradeScript>> = BTreeMap::new();
+        let mut reverse: BTreeMap<&'a ExtVersion, Vec<&'a UpgradeScript>> = BTreeMap::new();
+        let mut versions = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+
+        for script in scripts {
+            if script.prev.is_prerelease() || script.target.is_prerelease() {
+                continue;
+            }
+            forward.entry(&script.prev).or_default().push(script);
+            reverse.entry(&script.target).or_default().push(script);
+            versions.insert(&script.prev);
+            versions.insert(&script.target);
+            targets.insert(&script.target);
+        }
+
+        for edges in forward.values_mut() {
+            edges.sort_by(|a, b| a.target.cmp(&b.target));
+        }
+        for edges in reverse.values_mut() {
+            // Prefer newer predecessors when reverse-searching for the closest branch point.
+            edges.sort_by(|a, b| b.prev.cmp(&a.prev));
+        }
+
+        Self { forward, reverse, versions, targets }
+    }
+
+    /// Highest non-prerelease target version in the graph.
+    pub(crate) fn latest_target(&self) -> Option<&'a ExtVersion> {
+        self.targets.last().copied()
+    }
+
+    /// Reports whether `version` appears as an endpoint of any non-prerelease script in the graph.
+    pub(crate) fn contains_version(&self, version: &ExtVersion) -> bool {
+        self.versions.contains(version)
+    }
+
+    /// Shortest forward migration path (matching PostgreSQL's BFS) from `from` to `to`.
+    pub(crate) fn shortest_path(
+        &self,
+        from: &ExtVersion,
+        to: &ExtVersion,
+    ) -> Option<Vec<&'a UpgradeScript>> {
+        if from == to {
+            return Some(Vec::new());
+        }
+
+        let mut visited: BTreeSet<&ExtVersion> = BTreeSet::new();
+        let mut parent: BTreeMap<&'a ExtVersion, &'a UpgradeScript> = BTreeMap::new();
+        let mut queue: VecDeque<&ExtVersion> = VecDeque::new();
+
+        visited.insert(from);
+        queue.push_back(from);
+
+        let mut reached_target: Option<&'a ExtVersion> = None;
+        while let Some(node) = queue.pop_front() {
+            let Some(edges) = self.forward.get(node) else {
+                continue;
+            };
+            for &script in edges {
+                if !visited.insert(&script.target) {
+                    continue;
+                }
+                parent.insert(&script.target, script);
+                if &script.target == to {
+                    reached_target = Some(&script.target);
+                    break;
+                }
+                queue.push_back(&script.target);
+            }
+            if reached_target.is_some() {
+                break;
+            }
+        }
+
+        let mut cursor = reached_target?;
+        let mut path = Vec::new();
+        while cursor != from {
+            let script = parent[cursor];
+            path.push(script);
+            cursor = &script.prev;
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    /// Every version in the graph that has a directed path to `target` (including `target` itself
+    /// when it is present in the graph).
+    pub(crate) fn reachable_to(&self, target: &ExtVersion) -> BTreeSet<&'a ExtVersion> {
+        let mut reachable = BTreeSet::new();
+        let Some(&canonical_target) = self.versions.get(target) else {
+            return reachable;
+        };
+
+        let mut queue = VecDeque::new();
+        reachable.insert(canonical_target);
+        queue.push_back(canonical_target);
+
+        while let Some(node) = queue.pop_front() {
+            let Some(edges) = self.reverse.get(node) else {
+                continue;
+            };
+            for &script in edges {
+                if reachable.insert(&script.prev) {
+                    queue.push_back(&script.prev);
+                }
+            }
+        }
+
+        reachable
+    }
+
+    /// Every script in the graph that lies on some path reaching `version`.
+    pub(crate) fn ancestors_of(&self, version: &ExtVersion) -> Vec<&'a UpgradeScript> {
+        let reachable = self.reachable_to(version);
+        let mut scripts = Vec::new();
+        for node in &reachable {
+            if let Some(edges) = self.reverse.get(node) {
+                scripts.extend(edges.iter().copied());
+            }
+        }
+        scripts.sort_by(|a, b| a.target.cmp(&b.target).then_with(|| a.prev.cmp(&b.prev)));
+        scripts
+    }
+
+    /// Walks backwards from `from` along forward-ordered edges (`prev < target`) to find the
+    /// nearest ancestor `B < from` contained in `allowed`, returning `(B, path_from_B_to_from)`.
+    pub(crate) fn nearest_ancestor_in(
+        &self,
+        from: &ExtVersion,
+        allowed: &BTreeSet<&'a ExtVersion>,
+    ) -> Option<(&'a ExtVersion, Vec<&'a UpgradeScript>)> {
+        let &start = self.versions.get(from)?;
+        let mut visited: BTreeSet<&'a ExtVersion> = BTreeSet::new();
+        let mut child: BTreeMap<&'a ExtVersion, &'a UpgradeScript> = BTreeMap::new();
+        let mut queue = VecDeque::new();
+
+        visited.insert(start);
+        queue.push_back(start);
+
+        let mut found: Option<&'a ExtVersion> = None;
+        while let Some(node) = queue.pop_front() {
+            let Some(edges) = self.reverse.get(node) else {
+                continue;
+            };
+            for &script in edges {
+                if script.prev >= script.target {
+                    continue;
+                }
+                if !visited.insert(&script.prev) {
+                    continue;
+                }
+                child.insert(&script.prev, script);
+                if &script.prev < from && allowed.contains(&script.prev) {
+                    found = Some(&script.prev);
+                    break;
+                }
+                queue.push_back(&script.prev);
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+
+        let branch_point = found?;
+        let mut cursor = branch_point;
+        let mut path = Vec::new();
+        while cursor != start {
+            let script = child[cursor];
+            path.push(script);
+            cursor = &script.target;
+        }
+        Some((branch_point, path))
+    }
+
+    /// Every version in the graph (`< target`, and `>= min_version` if given) without a path to
+    /// `target`.
+    pub(crate) fn unreachable_versions(
+        &self,
+        target: &ExtVersion,
+        min_version: Option<&ExtVersion>,
+    ) -> Vec<&'a ExtVersion> {
+        let reachable = self.reachable_to(target);
+        self.versions
+            .iter()
+            .copied()
+            .filter(|&v| {
+                v < target && min_version.is_none_or(|min| v >= min) && !reachable.contains(v)
+            })
+            .collect()
+    }
+
+    /// Every version in `required` (non-prerelease, `< target`, and `>= min_version` if given)
+    /// without a path to `target`.
+    pub(crate) fn unreachable_from<'b>(
+        &self,
+        required: &'b [ExtVersion],
+        target: &ExtVersion,
+        min_version: Option<&ExtVersion>,
+    ) -> Vec<&'b ExtVersion> {
+        let reachable = self.reachable_to(target);
+        let mut missing: Vec<&'b ExtVersion> = required
+            .iter()
+            .filter(|v| {
+                !v.is_prerelease()
+                    && *v < target
+                    && min_version.is_none_or(|min| *v >= min)
+                    && !reachable.contains(*v)
+            })
+            .collect();
+        missing.sort();
+        missing.dedup();
+        missing
+    }
 }
 
 /// The version after `latest`: `current` once it has moved past `latest`, or else the next patch.
@@ -363,5 +597,62 @@ mod tests {
         assert!(updated.contains("default_version = '0.26.0'"));
         assert!(updated.contains("comment = 'test ext'"));
         assert!(updated.contains("relocatable = false"));
+    }
+
+    #[test]
+    fn migration_graph_tracks_paths_ancestors_and_dead_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let found = scripts(
+            dir.path(),
+            &[
+                "my_ext--0.26.0--0.27.0.sql",
+                "my_ext--0.27.0--0.27.1.sql",
+                "my_ext--0.27.1--0.27.2.sql",
+                "my_ext--0.27.1--0.28.0.sql",
+                "my_ext--0.28.0--0.28.1.sql",
+                "my_ext--0.28.1--0.29.0-rc.0.sql",
+            ],
+        );
+        let graph = MigrationGraph::from_scripts(&found);
+        let latest = graph.latest_target().unwrap();
+        assert_eq!(latest, &version("0.28.1"));
+
+        // 0.27.2 is a dead end; everything else reaches 0.28.1.
+        assert_eq!(graph.unreachable_versions(latest, None), vec![&version("0.27.2")]);
+        assert_eq!(
+            graph.unreachable_versions(latest, Some(&version("0.27.2"))),
+            vec![&version("0.27.2")]
+        );
+        assert!(graph.unreachable_versions(latest, Some(&version("0.28.0"))).is_empty());
+
+        // Ancestors of 0.28.1 exclude the sibling 0.27.1 -> 0.27.2 script.
+        let ancestor_targets: Vec<_> =
+            graph.ancestors_of(latest).into_iter().map(|s| s.target.to_string()).collect();
+        assert_eq!(ancestor_targets, ["0.27.0", "0.27.1", "0.28.0", "0.28.1"]);
+
+        // Shortest path from 0.26.0 to 0.28.1 walks through 0.27.1 and 0.28.0.
+        let path: Vec<_> = graph
+            .shortest_path(&version("0.26.0"), latest)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.target.to_string())
+            .collect();
+        assert_eq!(path, ["0.27.0", "0.27.1", "0.28.0", "0.28.1"]);
+        assert!(graph.shortest_path(&version("0.27.2"), latest).is_none());
+
+        // Nearest mainline ancestor of 0.27.2 is 0.27.1 via [0.27.1 -> 0.27.2].
+        let reachable = graph.reachable_to(latest);
+        let (branch_point, branch_edges) =
+            graph.nearest_ancestor_in(&version("0.27.2"), &reachable).unwrap();
+        assert_eq!(branch_point, &version("0.27.1"));
+        assert_eq!(branch_edges.len(), 1);
+        assert_eq!(branch_edges[0].target, version("0.27.2"));
+
+        // External required list catches both dead-end scripts and completely absent versions.
+        let required = [version("0.27.1"), version("0.27.2"), version("0.27.3"), version("0.28.1")];
+        assert_eq!(
+            graph.unreachable_from(&required, latest, None),
+            vec![&version("0.27.2"), &version("0.27.3")]
+        );
     }
 }

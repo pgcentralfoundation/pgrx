@@ -79,9 +79,10 @@ add_vector_index, 102.add_greeting_log.sql`. Dependencies carry through, so a fr
 on 102 doesn't need to repeat what 102 depends on.
 
 Every `-- depends-on` entry must match either another fragment in the unreleased directory or a
-`-- Fragment: <filename>` marker in an assembled script in `sql/`. Misspelled IDs and backported
-fragments whose prerequisites haven't arrived on the target branch are rejected by `install`,
-`migrate assemble` and [`cargo pgrx migrate check`](./ci.md).
+`-- Fragment: <filename>` marker in an assembled script on the upgrade path reaching the current
+release in `sql/` (scripts on unbridged sibling maintenance branches don't count). Misspelled IDs
+and backported fragments whose prerequisites haven't arrived on the target branch are rejected by
+`install`, `migrate assemble` and [`cargo pgrx migrate check`](./ci.md).
 
 ## Keeping Released and Unreleased Changes Apart
 

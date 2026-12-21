@@ -8,7 +8,8 @@ use super::fragment::{
     ShippedFragments, assemble_sql_content, load_fragments, resolve_and_sort_fragments,
 };
 use super::version::{
-    ExtVersion, existing_upgrade_scripts, resolve_prev_version, resolve_target_version,
+    ExtVersion, MigrationGraph, existing_upgrade_scripts, resolve_prev_version,
+    resolve_target_version,
 };
 use crate::CommandExecute;
 use eyre::eyre;
@@ -81,13 +82,19 @@ pub(crate) fn build_migrate_plan(
     let target = resolve_target_version(&scripts, target_version, current)?;
     let prev = resolve_prev_version(&scripts, &target, prev_version, current)?;
 
-    // A script ending at or before `prev` is already on the path to `prev`, so a fragment in one of
-    // them shipped in that release: it satisfies `-- depends-on` declarations, and assembling it
-    // again would apply it twice (a fragment left behind after copying a stable branch's script).
-    // A pre-release script ends after `prev` and legitimately shares its fragments with the final
-    // release without being part of the permanent upgrade chain.
-    let shipped =
-        ShippedFragments::from_scripts(scripts.iter().filter(|script| script.target <= prev))?;
+    // Only scripts on a path reaching `prev` have shipped on this lineage: a fragment shipped on a
+    // sibling maintenance branch (e.g. `0.27.2` when assembling `0.28.1 -> 0.29.0`) is not an
+    // ancestor of `prev` and must not be treated as already applied. Fall back to `target <= prev`
+    // if `prev` itself does not yet appear in `sql/` (e.g. an explicit `--prev-version` gap).
+    let graph = MigrationGraph::from_scripts(&scripts);
+    let ancestor_scripts = graph.ancestors_of(&prev);
+    let shipped = if !ancestor_scripts.is_empty() || graph.reachable_to(&prev).contains(&prev) {
+        ShippedFragments::from_scripts(ancestor_scripts)?
+    } else {
+        ShippedFragments::from_scripts(
+            scripts.iter().filter(|script| !script.target.is_prerelease() && script.target <= prev),
+        )?
+    };
     let raw_fragments = load_fragments(&context.unreleased_dir)?;
     for fragment in &raw_fragments {
         if let Some(script_path) = shipped.shipped_in(&fragment.filename) {
