@@ -67,16 +67,18 @@ pub struct PgrxSql<'a> {
     pub graph_root: NodeIndex,
     pub graph_bootstrap: Option<NodeIndex>,
     pub graph_finalize: Option<NodeIndex>,
-    pub schemas: HashMap<SchemaEntity<'a>, NodeIndex>,
-    pub extension_sqls: HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
-    pub externs: HashMap<PgExternEntity<'a>, NodeIndex>,
-    pub types: HashMap<PostgresTypeEntity<'a>, NodeIndex>,
+    // The entity maps are ordered because the order in which they are walked decides the order
+    // of the graph's edges, and with it the order of the generated SQL.
+    pub schemas: BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    pub extension_sqls: BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    pub externs: BTreeMap<PgExternEntity<'a>, NodeIndex>,
+    pub types: BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
     pub builtin_types: HashMap<String, NodeIndex>,
-    pub enums: HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    pub ords: HashMap<PostgresOrdEntity<'a>, NodeIndex>,
-    pub hashes: HashMap<PostgresHashEntity<'a>, NodeIndex>,
-    pub aggregates: HashMap<PgAggregateEntity<'a>, NodeIndex>,
-    pub triggers: HashMap<PgTriggerEntity<'a>, NodeIndex>,
+    pub enums: BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    pub ords: BTreeMap<PostgresOrdEntity<'a>, NodeIndex>,
+    pub hashes: BTreeMap<PostgresHashEntity<'a>, NodeIndex>,
+    pub aggregates: BTreeMap<PgAggregateEntity<'a>, NodeIndex>,
+    pub triggers: BTreeMap<PgTriggerEntity<'a>, NodeIndex>,
     pub extension_name: String,
     pub versioned_so: bool,
     pub qualify_default_schema: bool,
@@ -412,10 +414,9 @@ impl<'a> PgrxSql<'a> {
         //
         // [`SqlGraph::tarjan_scc`] starts from nodes in index order and follows each node's edges
         // in insertion order, so its output depends only on the order in which entities and
-        // their dependencies were added to the graph. If schema generation stops being
-        // consistent, look at how the graph is built.
-        //
-        // We have no tests around this as it's really just a property we'd like to have.
+        // their dependencies were added to the graph. [`PgrxSql::build`] adds both in the sorted
+        // order of the entities, which is why it keeps them in `BTreeMap`s: iterating a
+        // `HashMap` while adding edges would reorder the output from one process to the next.
         for nodes in self.graph.tarjan_scc().iter().rev() {
             let mut inner_sql = Vec::with_capacity(nodes.len());
 
@@ -984,11 +985,11 @@ fn initialize_extension_sqls<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
     root: NodeIndex,
     extension_sqls: Vec<ExtensionSqlEntity<'a>>,
-) -> eyre::Result<(HashMap<ExtensionSqlEntity<'a>, NodeIndex>, Option<NodeIndex>, Option<NodeIndex>)>
+) -> eyre::Result<(BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>, Option<NodeIndex>, Option<NodeIndex>)>
 {
     let mut bootstrap = None;
     let mut finalize = None;
-    let mut mapped_extension_sqls = HashMap::default();
+    let mut mapped_extension_sqls = BTreeMap::default();
     for item in extension_sqls {
         let entity: SqlGraphEntity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1036,12 +1037,12 @@ fn initialize_extension_sqls<'a>(
 /// A best effort attempt to find the related [`NodeIndex`] for some [`PositioningRef`].
 pub fn find_positioning_ref_target<'a, 'b>(
     positioning_ref: &'b PositioningRef,
-    types: &'b HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &'b HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    externs: &'b HashMap<PgExternEntity<'a>, NodeIndex>,
-    schemas: &'b HashMap<SchemaEntity<'a>, NodeIndex>,
-    extension_sqls: &'b HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
-    triggers: &'b HashMap<PgTriggerEntity<'a>, NodeIndex>,
+    types: &'b BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &'b BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    externs: &'b BTreeMap<PgExternEntity<'a>, NodeIndex>,
+    schemas: &'b BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    extension_sqls: &'b BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    triggers: &'b BTreeMap<PgTriggerEntity<'a>, NodeIndex>,
 ) -> Option<&'b NodeIndex> {
     match positioning_ref {
         PositioningRef::FullPath(path) => {
@@ -1094,12 +1095,12 @@ pub fn find_positioning_ref_target<'a, 'b>(
 
 fn connect_extension_sqls<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
-    triggers: &HashMap<PgTriggerEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
+    triggers: &BTreeMap<PgTriggerEntity<'a>, NodeIndex>,
 ) -> eyre::Result<()> {
     for (item, &index) in extension_sqls {
         make_schema_connection(
@@ -1146,8 +1147,8 @@ fn initialize_schemas<'a>(
     bootstrap: Option<NodeIndex>,
     finalize: Option<NodeIndex>,
     schemas: Vec<SchemaEntity<'a>>,
-) -> eyre::Result<HashMap<SchemaEntity<'a>, NodeIndex>> {
-    let mut mapped_schemas = HashMap::default();
+) -> eyre::Result<BTreeMap<SchemaEntity<'a>, NodeIndex>> {
+    let mut mapped_schemas = BTreeMap::default();
     for item in schemas {
         let entity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1164,7 +1165,7 @@ fn initialize_schemas<'a>(
 
 fn connect_schemas<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
     root: NodeIndex,
 ) {
     for index in schemas.values().copied() {
@@ -1178,8 +1179,8 @@ fn initialize_enums<'a>(
     bootstrap: Option<NodeIndex>,
     finalize: Option<NodeIndex>,
     enums: Vec<PostgresEnumEntity<'a>>,
-) -> eyre::Result<HashMap<PostgresEnumEntity<'a>, NodeIndex>> {
-    let mut mapped_enums = HashMap::default();
+) -> eyre::Result<BTreeMap<PostgresEnumEntity<'a>, NodeIndex>> {
+    let mut mapped_enums = BTreeMap::default();
     for item in enums {
         let entity: SqlGraphEntity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1191,8 +1192,8 @@ fn initialize_enums<'a>(
 
 fn connect_enums<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
 ) {
     for (item, &index) in enums {
         make_schema_connection(
@@ -1212,8 +1213,8 @@ fn initialize_types<'a>(
     bootstrap: Option<NodeIndex>,
     finalize: Option<NodeIndex>,
     types: Vec<PostgresTypeEntity<'a>>,
-) -> eyre::Result<HashMap<PostgresTypeEntity<'a>, NodeIndex>> {
-    let mut mapped_types = HashMap::default();
+) -> eyre::Result<BTreeMap<PostgresTypeEntity<'a>, NodeIndex>> {
+    let mut mapped_types = BTreeMap::default();
     for item in types {
         let entity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1225,9 +1226,9 @@ fn initialize_types<'a>(
 
 fn connect_types<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
 ) -> eyre::Result<()> {
     for (item, &index) in types {
         make_schema_connection(
@@ -1285,11 +1286,11 @@ fn initialize_externs<'a>(
     bootstrap: Option<NodeIndex>,
     finalize: Option<NodeIndex>,
     externs: Vec<PgExternEntity<'a>>,
-    mapped_types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    mapped_enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    mapped_extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
-) -> eyre::Result<(HashMap<PgExternEntity<'a>, NodeIndex>, HashMap<String, NodeIndex>)> {
-    let mut mapped_externs = HashMap::default();
+    mapped_types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    mapped_enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    mapped_extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
+) -> eyre::Result<(BTreeMap<PgExternEntity<'a>, NodeIndex>, HashMap<String, NodeIndex>)> {
+    let mut mapped_externs = BTreeMap::default();
     let mut mapped_builtin_types = HashMap::default();
     for item in externs {
         let entity: SqlGraphEntity = item.clone().into();
@@ -1366,14 +1367,14 @@ fn initialize_externs<'a>(
 
 fn connect_externs<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
-    hashes: &HashMap<PostgresHashEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
+    hashes: &BTreeMap<PostgresHashEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
     builtin_types: &HashMap<String, NodeIndex>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
-    triggers: &HashMap<PgTriggerEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    triggers: &BTreeMap<PgTriggerEntity<'a>, NodeIndex>,
 ) -> eyre::Result<()> {
     for (item, &index) in externs {
         let mut found_schema_declaration = false;
@@ -1525,8 +1526,8 @@ fn initialize_ords<'a>(
     bootstrap: Option<NodeIndex>,
     finalize: Option<NodeIndex>,
     ords: Vec<PostgresOrdEntity<'a>>,
-) -> eyre::Result<HashMap<PostgresOrdEntity<'a>, NodeIndex>> {
-    let mut mapped_ords = HashMap::default();
+) -> eyre::Result<BTreeMap<PostgresOrdEntity<'a>, NodeIndex>> {
+    let mut mapped_ords = BTreeMap::default();
     for item in ords {
         let entity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1538,11 +1539,11 @@ fn initialize_ords<'a>(
 
 fn connect_ords<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    ords: &HashMap<PostgresOrdEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
+    ords: &BTreeMap<PostgresOrdEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
 ) {
     for (item, &index) in ords {
         make_schema_connection(
@@ -1591,8 +1592,8 @@ fn initialize_hashes<'a>(
     bootstrap: Option<NodeIndex>,
     finalize: Option<NodeIndex>,
     hashes: Vec<PostgresHashEntity<'a>>,
-) -> eyre::Result<HashMap<PostgresHashEntity<'a>, NodeIndex>> {
-    let mut mapped_hashes = HashMap::default();
+) -> eyre::Result<BTreeMap<PostgresHashEntity<'a>, NodeIndex>> {
+    let mut mapped_hashes = BTreeMap::default();
     for item in hashes {
         let entity: SqlGraphEntity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1604,11 +1605,11 @@ fn initialize_hashes<'a>(
 
 fn connect_hashes<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    hashes: &HashMap<PostgresHashEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
+    hashes: &BTreeMap<PostgresHashEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
 ) {
     for (item, &index) in hashes {
         make_schema_connection(
@@ -1637,11 +1638,11 @@ fn initialize_aggregates<'a>(
     finalize: Option<NodeIndex>,
     aggregates: Vec<PgAggregateEntity<'a>>,
     mapped_builtin_types: &mut HashMap<String, NodeIndex>,
-    mapped_enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    mapped_types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    mapped_extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
-) -> eyre::Result<HashMap<PgAggregateEntity<'a>, NodeIndex>> {
-    let mut mapped_aggregates = HashMap::default();
+    mapped_enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    mapped_types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    mapped_extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
+) -> eyre::Result<BTreeMap<PgAggregateEntity<'a>, NodeIndex>> {
+    let mut mapped_aggregates = BTreeMap::default();
     for item in aggregates {
         let entity: SqlGraphEntity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1738,12 +1739,12 @@ fn connect_aggregate<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
     item: &PgAggregateEntity<'a>,
     index: NodeIndex,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
     builtin_types: &HashMap<String, NodeIndex>,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
 ) -> eyre::Result<()> {
     make_schema_connection(
         graph,
@@ -1936,13 +1937,13 @@ fn connect_aggregate<'a>(
 
 fn connect_aggregates<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    aggregates: &HashMap<PgAggregateEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
+    aggregates: &BTreeMap<PgAggregateEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
     builtin_types: &HashMap<String, NodeIndex>,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
 ) -> eyre::Result<()> {
     for (item, &index) in aggregates {
         connect_aggregate(
@@ -1966,8 +1967,8 @@ fn initialize_triggers<'a>(
     bootstrap: Option<NodeIndex>,
     finalize: Option<NodeIndex>,
     triggers: Vec<PgTriggerEntity<'a>>,
-) -> eyre::Result<HashMap<PgTriggerEntity<'a>, NodeIndex>> {
-    let mut mapped_triggers = HashMap::default();
+) -> eyre::Result<BTreeMap<PgTriggerEntity<'a>, NodeIndex>> {
+    let mut mapped_triggers = BTreeMap::default();
     for item in triggers {
         let entity: SqlGraphEntity = item.clone().into();
         let index = graph.add_node(entity);
@@ -1980,8 +1981,8 @@ fn initialize_triggers<'a>(
 
 fn connect_triggers<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
-    triggers: &HashMap<PgTriggerEntity<'a>, NodeIndex>,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
+    triggers: &BTreeMap<PgTriggerEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
 ) {
     for (item, &index) in triggers {
         make_schema_connection(
@@ -2001,7 +2002,7 @@ fn make_schema_connection<'a>(
     index: NodeIndex,
     _rust_identifier: &str,
     module_path: &str,
-    schemas: &HashMap<SchemaEntity<'a>, NodeIndex>,
+    schemas: &BTreeMap<SchemaEntity<'a>, NodeIndex>,
 ) -> bool {
     let mut found = false;
     for (schema_item, &schema_index) in schemas {
@@ -2020,7 +2021,7 @@ fn make_extern_connection<'a>(
     index: NodeIndex,
     _rust_identifier: &str,
     full_path: &str,
-    externs: &HashMap<PgExternEntity<'a>, NodeIndex>,
+    externs: &BTreeMap<PgExternEntity<'a>, NodeIndex>,
 ) -> eyre::Result<()> {
     match externs.iter().find(|(extern_item, _)| full_path == extern_item.full_path) {
         Some((_, extern_index)) => {
@@ -2045,8 +2046,8 @@ fn aggregate_slot(name: Option<&str>, kind: &str) -> String {
 
 fn find_type_or_enum<'a>(
     type_ident: &str,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
 ) -> Option<NodeIndex> {
     types
         .iter()
@@ -2057,7 +2058,7 @@ fn find_type_or_enum<'a>(
 }
 
 fn find_declared_type_or_enum<'a>(
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
     type_ident: &str,
 ) -> Option<NodeIndex> {
     extension_sqls.iter().find_map(|(item, index)| {
@@ -2070,18 +2071,18 @@ fn find_declared_type_or_enum<'a>(
 
 fn find_graph_type_target<'a>(
     type_ident: &str,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
 ) -> Option<NodeIndex> {
     find_type_or_enum(type_ident, types, enums)
         .or_else(|| find_declared_type_or_enum(extension_sqls, type_ident))
 }
 
 fn ensure_unique_type_targets<'a>(
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
 ) -> eyre::Result<()> {
     let mut seen = BTreeMap::<String, Vec<String>>::new();
 
@@ -2140,9 +2141,9 @@ fn initialize_resolved_type<'a>(
     builtin_types: &mut HashMap<String, NodeIndex>,
     type_ident: &str,
     type_origin: TypeOrigin,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
     owner_kind: &str,
     owner_name: &str,
     slot: &str,
@@ -2168,10 +2169,10 @@ fn connect_resolved_type<'a>(
     requires: SqlGraphRequires,
     type_ident: &str,
     type_origin: TypeOrigin,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
     builtin_types: &HashMap<String, NodeIndex>,
-    extension_sqls: &HashMap<ExtensionSqlEntity<'a>, NodeIndex>,
+    extension_sqls: &BTreeMap<ExtensionSqlEntity<'a>, NodeIndex>,
     owner_kind: &str,
     owner_name: &str,
     slot: &str,
@@ -2200,8 +2201,8 @@ fn make_type_or_enum_connection<'a>(
     graph: &mut SqlGraph<SqlGraphEntity<'a>, SqlGraphRequires>,
     index: NodeIndex,
     type_ident: &str,
-    types: &HashMap<PostgresTypeEntity<'a>, NodeIndex>,
-    enums: &HashMap<PostgresEnumEntity<'a>, NodeIndex>,
+    types: &BTreeMap<PostgresTypeEntity<'a>, NodeIndex>,
+    enums: &BTreeMap<PostgresEnumEntity<'a>, NodeIndex>,
 ) -> bool {
     find_type_or_enum(type_ident, types, enums)
         .map(|ty_index| graph.add_edge(ty_index, index, SqlGraphRequires::By))
@@ -3676,5 +3677,50 @@ mod tests {
         let (out, _) = slice_with_warnings(&sql, &["state_fn".into()], "myext", Some("myext"));
         assert!(out.contains("'$libdir/myext'"), "missing libdir substitution:\n{out}");
         assert!(!out.contains("'MODULE_PATHNAME'"), "raw placeholder leaked:\n{out}");
+    }
+
+    #[test]
+    fn full_schema_is_identical_across_builds() {
+        fn leak(name: String) -> &'static str {
+            Box::leak(name.into_boxed_str())
+        }
+
+        // Functions that share an argument type hang off one graph node, and independent
+        // `extension_sql!()` blocks hang off the root: both leave their relative order open.
+        let color = extension_owned_type("tests::Color", "tests::Color", "Color");
+        let mut entities = vec![
+            SqlGraphEntity::ExtensionRoot(control_file()),
+            SqlGraphEntity::Enum(enum_entity("Color")),
+        ];
+        for i in 0..8 {
+            entities.push(SqlGraphEntity::Function(function_entity(
+                leak(format!("color_fn_{i}")),
+                vec![PgExternArgumentEntity { pattern: "color", used_ty: color.clone() }],
+                PgExternReturnEntity::None,
+            )));
+            entities.push(SqlGraphEntity::CustomSql(ExtensionSqlEntity {
+                module_path: "tests",
+                full_path: leak(format!("tests::block_{i}")),
+                sql: leak(format!("SELECT {i};")),
+                file: "test.rs",
+                line: 1,
+                name: leak(format!("block_{i}")),
+                bootstrap: false,
+                finalize: false,
+                requires: vec![],
+                creates: vec![],
+            }));
+        }
+
+        let generate = || {
+            PgrxSql::build(entities.clone().into_iter(), "test".into(), false)
+                .unwrap()
+                .to_sql()
+                .unwrap()
+        };
+        let first = generate();
+        for _ in 0..16 {
+            assert_eq!(generate(), first);
+        }
     }
 }
