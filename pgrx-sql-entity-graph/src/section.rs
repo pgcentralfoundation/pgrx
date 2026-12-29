@@ -184,6 +184,48 @@ pub fn is_schema_section_name(name: &str) -> bool {
         || name == LEGACY_MACHO_SECTION_PATH
 }
 
+/// Align emitted schema entries so targets like s390x don't insert padding between them.
+pub const ENTRY_ALIGNMENT: usize = 8;
+
+pub const fn padded_entry_len(unpadded_len: usize) -> usize {
+    let rem = unpadded_len % ENTRY_ALIGNMENT;
+    if rem == 0 { unpadded_len } else { unpadded_len + (ENTRY_ALIGNMENT - rem) }
+}
+
+pub const fn pad_entry<const UNPAD: usize, const PAD: usize>(entry: [u8; UNPAD]) -> [u8; PAD] {
+    if UNPAD < u32_len() {
+        panic!("pgrx schema entry shorter than length prefix");
+    }
+    let payload_len = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]) as usize;
+    if u32_len() + payload_len != UNPAD {
+        panic!("pgrx schema entry length mismatch");
+    }
+    if PAD != padded_entry_len(UNPAD) {
+        panic!("pgrx schema entry padded length mismatch");
+    }
+    let padded_payload_len = PAD - u32_len();
+    if padded_payload_len > u32::MAX as usize {
+        panic!("pgrx schema entry length overflow");
+    }
+
+    let mut out = [0u8; PAD];
+    let [b0, b1, b2, b3] = (padded_payload_len as u32).to_le_bytes();
+    out[0] = b0;
+    out[1] = b1;
+    out[2] = b2;
+    out[3] = b3;
+    let mut i = u32_len();
+    while i < UNPAD {
+        out[i] = entry[i];
+        i += 1;
+    }
+    out
+}
+
+fn is_valid_padding(bytes: &[u8]) -> bool {
+    bytes.len() < ENTRY_ALIGNMENT && bytes.iter().all(|byte| *byte == 0)
+}
+
 #[macro_export]
 macro_rules! __pgrx_schema_entry {
     ($name:ident, $len:expr, $payload:expr) => {
@@ -192,7 +234,10 @@ macro_rules! __pgrx_schema_entry {
         #[allow(non_upper_case_globals)]
         #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__pgrxsc"))]
         #[cfg_attr(not(target_os = "macos"), unsafe(link_section = ".pgrxsc"))]
-        static $name: [u8; $len] = $payload;
+        static $name: [u8; $crate::section::padded_entry_len($len)] = $crate::section::pad_entry::<
+            { $len },
+            { $crate::section::padded_entry_len($len) },
+        >($payload);
     };
 }
 
@@ -1145,14 +1190,20 @@ pub fn decode_entity<'a>(payload: &'a [u8]) -> Result<SqlGraphEntity<'a>> {
         other => return Err(eyre!("invalid entity tag in schema entry: {other}")),
     };
 
-    reader.finish()?;
+    if !is_valid_padding(&payload[reader.pos..]) {
+        reader.finish()?;
+    }
     Ok(entity)
+}
+
+fn is_sentinel_payload(payload: &[u8]) -> bool {
+    payload.strip_prefix(SECTION_SENTINEL_PAYLOAD.as_slice()).is_some_and(is_valid_padding)
 }
 
 pub fn decode_entities<'a>(section: &'a [u8]) -> Result<Vec<SqlGraphEntity<'a>>> {
     entry_payloads(section)?
         .into_iter()
-        .filter(|payload| *payload != SECTION_SENTINEL_PAYLOAD.as_slice())
+        .filter(|payload| !is_sentinel_payload(payload))
         .map(decode_entity)
         .collect()
 }
@@ -1228,6 +1279,53 @@ mod tests {
         let entities = decode_entities(&section).unwrap();
         assert_eq!(entities.len(), 2);
         assert!(entities.iter().all(|entity| matches!(entity, SqlGraphEntity::Schema(_))));
+    }
+
+    #[test]
+    fn padded_entries_are_aligned_and_round_trip() {
+        const PAYLOAD_LEN: usize =
+            u8_len() + str_len("module") + str_len("tests") + str_len("file.rs") + u32_len();
+        const TOTAL_LEN: usize = u32_len() + PAYLOAD_LEN;
+        assert_ne!(TOTAL_LEN % ENTRY_ALIGNMENT, 0);
+
+        const ENTRY: [u8; TOTAL_LEN] = EntryWriter::<TOTAL_LEN>::new()
+            .u32(PAYLOAD_LEN as u32)
+            .u8(ENTITY_SCHEMA)
+            .str("module")
+            .str("tests")
+            .str("file.rs")
+            .u32(42)
+            .finish();
+        crate::__pgrx_schema_entry!(PADDED_TEST_ENTRY, TOTAL_LEN, ENTRY);
+        crate::__pgrx_schema_entry!(
+            PADDED_TEST_SENTINEL,
+            SECTION_SENTINEL_ENTRY_LEN,
+            schema_section_sentinel_entry()
+        );
+
+        assert_eq!(PADDED_TEST_ENTRY.len() % ENTRY_ALIGNMENT, 0);
+        assert_eq!(PADDED_TEST_SENTINEL.len() % ENTRY_ALIGNMENT, 0);
+
+        let mut section = Vec::new();
+        section.extend_from_slice(&PADDED_TEST_ENTRY);
+        section.extend_from_slice(&PADDED_TEST_SENTINEL);
+        section.extend_from_slice(&PADDED_TEST_ENTRY);
+
+        let entities = decode_entities(&section).unwrap();
+        assert_eq!(entities.len(), 2);
+        assert!(entities.iter().all(|entity| matches!(entity, SqlGraphEntity::Schema(_))));
+
+        let mut too_many_zeros = ENTRY[u32_len()..].to_vec();
+        too_many_zeros.extend_from_slice(&[0; ENTRY_ALIGNMENT]);
+        assert!(decode_entity(&too_many_zeros).is_err());
+
+        let mut nonzero_tail = ENTRY[u32_len()..].to_vec();
+        nonzero_tail.push(1);
+        assert!(decode_entity(&nonzero_tail).is_err());
+
+        let mut sentinel_too_many_zeros = SECTION_SENTINEL_PAYLOAD.to_vec();
+        sentinel_too_many_zeros.extend_from_slice(&[0; ENTRY_ALIGNMENT]);
+        assert!(!is_sentinel_payload(&sentinel_too_many_zeros));
     }
 
     #[test]
