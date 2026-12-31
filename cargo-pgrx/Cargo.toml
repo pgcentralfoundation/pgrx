@@ -35,7 +35,7 @@ regex.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
 
-arx-pack = "0.3.7" # RPM and DEB packages for `cargo pgrx package`
+arx-pack = "0.4.2" # RPM and DEB packages for `cargo pgrx package`
 flate2 = "1" # target bundles are gzipped tar archives
 tar = "0.4"
 clap = { version = "4.4.2", features = ["env", "suggestions", "cargo", "derive", "wrap_help"] }
