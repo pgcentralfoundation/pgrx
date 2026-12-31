@@ -136,9 +136,9 @@ dependencies = [
 
 [[package]]
 name = "arx-pack"
-version = "0.3.7"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9668d2aa97b0a2ff788359c816e7ab8b6515138af93f011ea0e6af056c3385be"
+checksum = "70c2dcc17913ddc1c0dce6263bd5c9e75c68441eebe27641e6cabcb1246bb80e"
 dependencies = [
  "anyhow",
  "ar",
@@ -146,6 +146,7 @@ dependencies = [
  "md-5 0.10.6",
  "rpm",
  "serde",
+ "sha1",
  "sha2 0.10.9",
  "tar",
  "tempfile",
