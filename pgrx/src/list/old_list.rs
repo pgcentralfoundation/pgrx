@@ -130,20 +130,34 @@ impl<T> PgList<T> {
         cell.as_mut().expect("cell is null").ptr_value = with as void_mut_ptr;
     }
 
+    /// Replace the integer at index `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this is not a list of integers, or if `i` is out of bounds.
     #[inline]
     pub fn replace_int(&mut self, i: usize, with: i32) {
-        unsafe {
-            let cell = pg_sys::list_nth_cell(self.list, i as i32);
-            cell.as_mut().expect("cell is null").int_value = with;
+        if self.get_int(i).is_none() {
+            panic!("index out of bounds: the len is {} but the index is {i}", self.len());
         }
+        // SAFETY: `get_int` checked that this is a list of integers with a cell at `i`. So the list
+        // is not NIL, `i` fits in an `i32`, and the cell may be overwritten with an integer.
+        unsafe { (*pg_sys::list_nth_cell(self.list, i as i32)).int_value = with };
     }
 
+    /// Replace the oid at index `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this is not a list of oids, or if `i` is out of bounds.
     #[inline]
     pub fn replace_oid(&mut self, i: usize, with: pg_sys::Oid) {
-        unsafe {
-            let cell = pg_sys::list_nth_cell(self.list, i as i32);
-            cell.as_mut().expect("cell is null").oid_value = with;
+        if self.get_oid(i).is_none() {
+            panic!("index out of bounds: the len is {} but the index is {i}", self.len());
         }
+        // SAFETY: `get_oid` checked that this is a list of oids with a cell at `i`. So the list
+        // is not NIL, `i` fits in an `i32`, and the cell may be overwritten with an oid.
+        unsafe { (*pg_sys::list_nth_cell(self.list, i as i32)).oid_value = with };
     }
 
     #[inline]
